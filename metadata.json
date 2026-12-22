@@ -1,0 +1,6 @@
+{
+  "name": "DocuMorph - Editor de PDF Profesional",
+  "description": "Editor visual de PDF: edita textos existentes directamente en la página, firma, anota, censura datos, rota y gestiona páginas con precisión exacta.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,213 @@
+import React, { useRef } from 'react';
+import {
+  FileText,
+  Layers,
+  Upload,
+  Download,
+  FileCheck,
+  ChevronDown,
+  Sparkles,
+  X,
+  FolderOpen,
+} from 'lucide-react';
+import type { AppView } from '../types/pdf';
+
+interface NavbarProps {
+  currentView: AppView;
+  onViewChange: (view: AppView) => void;
+  documentName: string | null;
+  pageCount: number;
+  hasDocument: boolean;
+  onUploadPdf: (file: File) => void;
+  onLoadSample: (type: 'contract' | 'invoice') => void;
+  onExportPdf: () => void;
+  onCloseDocument?: () => void;
+  isProcessing: boolean;
+  editedItemsCount?: number;
+}
+
+export const Navbar: React.FC<NavbarProps> = ({
+  currentView,
+  onViewChange,
+  documentName,
+  pageCount,
+  hasDocument,
+  onUploadPdf,
+  onLoadSample,
+  onExportPdf,
+  onCloseDocument,
+  isProcessing,
+  editedItemsCount = 0,
+}) => {
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const [samplesOpen, setSamplesOpen] = React.useState(false);
+  const samplesRef = useRef<HTMLDivElement>(null);
+
+  React.useEffect(() => {
+    const handleClickOutside = (e: MouseEvent) => {
+      if (samplesRef.current && !samplesRef.current.contains(e.target as Node)) {
+        setSamplesOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', handleClickOutside);
+    return () => document.removeEventListener('mousedown', handleClickOutside);
+  }, []);
+
+  const handleFileInput = (e: React.ChangeEvent<HTMLInputElement>) => {
+    if (e.target.files && e.target.files[0]) {
+      const file = e.target.files[0];
+      onUploadPdf(file);
+      e.target.value = ''; // Reset so the same file can be reopened if desired
+    }
+  };
+
+  return (
+    <header className="h-16 px-4 md:px-6 bg-[#0f172a] border-b border-slate-800/80 flex items-center justify-between z-30 shrink-0">
+      {/* Zone 1: Wordmark & Active Document Badge */}
+      <div className="flex items-center gap-3">
+        <a href="/" className="flex items-center gap-2 group">
+          <div className="w-8 h-8 rounded-lg bg-gradient-to-br from-indigo-500 to-blue-600 flex items-center justify-center text-white shadow-md shadow-indigo-500/20 group-hover:scale-105 transition-transform">
+            <FileText className="w-4 h-4" />
+          </div>
+          <span className="text-lg font-bold tracking-tight text-white hidden sm:inline">
+            DocuMorph
+          </span>
+        </a>
+
+        {hasDocument && documentName && (
+          <div className="flex items-center gap-2 pl-3 border-l border-slate-700/60 text-xs">
+            <div className="flex items-center gap-1.5 bg-slate-800/90 border border-slate-700/80 px-2.5 py-1 rounded-md text-slate-200">
+              <span className="max-w-[180px] md:max-w-[280px] truncate font-medium text-slate-100" title={documentName}>
+                {documentName}
+              </span>
+              <span className="text-[10px] text-slate-400 font-mono">
+                ({pageCount} {pageCount === 1 ? 'pág' : 'págs'})
+              </span>
+              {editedItemsCount > 0 && (
+                <span className="ml-1 px-1.5 py-0.2 bg-emerald-600/30 text-emerald-300 border border-emerald-500/40 text-[10px] rounded-full font-medium" title="Elementos editados">
+                  {editedItemsCount} editados
+                </span>
+              )}
+            </div>
+            {onCloseDocument && (
+              <button
+                onClick={onCloseDocument}
+                title="Cerrar este documento"
+                className="p-1 rounded text-slate-400 hover:text-rose-400 hover:bg-slate-800 transition-colors"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            )}
+          </div>
+        )}
+      </div>
+
+      {/* Zone 2: Navigation Modes */}
+      <nav className="flex items-center p-1 bg-slate-900/90 rounded-lg border border-slate-800">
+        <button
+          onClick={() => onViewChange('editor')}
+          className={`flex items-center gap-2 px-3.5 py-1.5 text-xs font-semibold rounded-md transition-all whitespace-nowrap ${
+            currentView === 'editor'
+              ? 'bg-indigo-600 text-white shadow-sm'
+              : 'text-slate-400 hover:text-slate-200'
+          }`}
+        >
+          <FileText className="w-3.5 h-3.5" />
+          <span>Editor de PDF</span>
+        </button>
+
+        <button
+          onClick={() => onViewChange('merge')}
+          className={`flex items-center gap-2 px-3.5 py-1.5 text-xs font-semibold rounded-md transition-all whitespace-nowrap ${
+            currentView === 'merge'
+              ? 'bg-indigo-600 text-white shadow-sm'
+              : 'text-slate-400 hover:text-slate-200'
+          }`}
+        >
+          <Layers className="w-3.5 h-3.5" />
+          <span>Combinar PDFs</span>
+        </button>
+      </nav>
+
+      {/* Zone 3: Primary Actions */}
+      <div className="flex items-center gap-2">
+        {/* Sample Docs dropdown */}
+        <div className="relative" ref={samplesRef}>
+          <button
+            onClick={() => setSamplesOpen(!samplesOpen)}
+            className="hidden sm:flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-slate-300 hover:text-white bg-slate-800/80 hover:bg-slate-700/80 border border-slate-700/60 rounded-md transition-colors"
+          >
+            <Sparkles className="w-3.5 h-3.5 text-amber-400" />
+            <span>Ejemplos</span>
+            <ChevronDown className="w-3 h-3 text-slate-400" />
+          </button>
+
+          {samplesOpen && (
+            <div className="absolute right-0 mt-1.5 w-56 bg-slate-900 border border-slate-700 rounded-lg shadow-xl shadow-black/50 py-1.5 z-50">
+              <div className="px-3 py-1 text-[11px] font-semibold text-slate-400 uppercase tracking-wider">
+                Documentos de prueba
+              </div>
+              <button
+                onClick={() => {
+                  onLoadSample('contract');
+                  setSamplesOpen(false);
+                }}
+                className="w-full text-left px-3 py-2 text-xs text-slate-200 hover:bg-indigo-600/20 hover:text-indigo-300 flex items-center gap-2"
+              >
+                <FileCheck className="w-4 h-4 text-indigo-400 shrink-0" />
+                <div>
+                  <p className="font-medium">Contrato Legal</p>
+                  <p className="text-[10px] text-slate-400">2 páginas con cláusulas y firmas</p>
+                </div>
+              </button>
+              <button
+                onClick={() => {
+                  onLoadSample('invoice');
+                  setSamplesOpen(false);
+                }}
+                className="w-full text-left px-3 py-2 text-xs text-slate-200 hover:bg-indigo-600/20 hover:text-indigo-300 flex items-center gap-2"
+              >
+                <FileText className="w-4 h-4 text-emerald-400 shrink-0" />
+                <div>
+                  <p className="font-medium">Factura Comercial</p>
+                  <p className="text-[10px] text-slate-400">Tabla de precios y desgloses</p>
+                </div>
+              </button>
+            </div>
+          )}
+        </div>
+
+        {/* Upload Button */}
+        <input
+          type="file"
+          ref={fileInputRef}
+          onChange={handleFileInput}
+          accept="application/pdf"
+          className="hidden"
+        />
+        <button
+          onClick={() => {
+            if (fileInputRef.current) {
+              fileInputRef.current.value = '';
+              fileInputRef.current.click();
+            }
+          }}
+          className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-slate-800 hover:bg-slate-700 border border-slate-600 rounded-md transition-colors shadow-xs"
+        >
+          <FolderOpen className="w-3.5 h-3.5 text-indigo-400" />
+          <span>{hasDocument ? 'Abrir otro PDF' : 'Abrir PDF'}</span>
+        </button>
+
+        {/* Primary Export Button */}
+        <button
+          onClick={onExportPdf}
+          disabled={!hasDocument || isProcessing}
+          className="flex items-center gap-1.5 px-4 py-1.5 text-xs font-semibold text-white bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 disabled:pointer-events-none rounded-md shadow-sm transition-colors whitespace-nowrap"
+        >
+          <Download className="w-3.5 h-3.5" />
+          <span>Guardar PDF</span>
+        </button>
+      </div>
+    </header>
+  );
+};
