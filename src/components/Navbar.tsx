@@ -10,6 +10,8 @@ import {
   X,
   FolderOpen,
   Wrench,
+  LogOut,
+  ShieldCheck,
 } from 'lucide-react';
 import type { AppView } from '../types/pdf';
 
@@ -25,6 +27,10 @@ interface NavbarProps {
   onCloseDocument?: () => void;
   isProcessing: boolean;
   editedItemsCount?: number;
+  userEmail?: string | null;
+  isAdmin?: boolean;
+  onOpenAccessModal?: () => void;
+  onSignOut?: () => void;
 }
 
 export const Navbar: React.FC<NavbarProps> = ({
@@ -39,6 +45,10 @@ export const Navbar: React.FC<NavbarProps> = ({
   onCloseDocument,
   isProcessing,
   editedItemsCount = 0,
+  userEmail,
+  isAdmin = false,
+  onOpenAccessModal,
+  onSignOut,
 }) => {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [samplesOpen, setSamplesOpen] = React.useState(false);
@@ -221,6 +231,28 @@ export const Navbar: React.FC<NavbarProps> = ({
           <Download className="w-3.5 h-3.5" />
           <span>Guardar PDF</span>
         </button>
+
+        {isAdmin && onOpenAccessModal && (
+          <button
+            type="button"
+            onClick={onOpenAccessModal}
+            title="Gestionar correos autorizados"
+            className="p-1.5 rounded-md text-[#00ff66] bg-emerald-950/60 hover:bg-emerald-900/70 border border-emerald-700/60 transition-colors"
+          >
+            <ShieldCheck className="w-4 h-4" />
+          </button>
+        )}
+
+        {onSignOut && (
+          <button
+            type="button"
+            onClick={onSignOut}
+            title={userEmail ? `Cerrar sesión (${userEmail})` : 'Cerrar sesión'}
+            className="p-1.5 rounded-md text-slate-300 hover:text-rose-300 bg-slate-900 hover:bg-rose-950/50 border border-slate-700 transition-colors"
+          >
+            <LogOut className="w-4 h-4" />
+          </button>
+        )}
       </div>
     </header>
   );

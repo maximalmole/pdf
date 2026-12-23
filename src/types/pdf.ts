@@ -22,7 +22,8 @@ export type ToolsTab =
   | 'compress'
   | 'organize'
   | 'extract_text'
-  | 'metadata';
+  | 'metadata'
+  | 'manga_translate';
 
 export type WatermarkPosition = 'diagonal' | 'center' | 'top' | 'bottom' | 'tile';
 
@@ -242,3 +243,28 @@ export interface LoadedPdfDocument {
   bytes: Uint8Array;
   pages: DocumentPage[];
 }
+
+export interface MangaBubble {
+  id: string;
+  box2d: [number, number, number, number]; // [ymin, xmin, ymax, xmax] normalized 0-1000
+  originalText: string;
+  translatedText: string;
+  bgColor: string;
+  textColor: string;
+  fontSizeScale: number;
+  enabled: boolean;
+  shape: 'ellipse' | 'rect';
+}
+
+export interface MangaPageItem {
+  id: string;
+  name: string;
+  dataUrl: string;
+  mimeType: 'image/png' | 'image/jpeg' | 'image/webp';
+  width: number;
+  height: number;
+  bubbles: MangaBubble[];
+  translated: boolean;
+  error?: string;
+}
+

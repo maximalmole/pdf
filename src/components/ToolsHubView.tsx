@@ -28,7 +28,9 @@ import {
   Info,
   RotateCcw,
   ShieldAlert,
+  BookOpen,
 } from 'lucide-react';
+import { MangaTranslatorPanel } from './MangaTranslatorPanel';
 import type {
   ToolsTab,
   DocumentPage,
@@ -897,9 +899,10 @@ export const ToolsHubView: React.FC<ToolsHubViewProps> = ({
     { id: 'extract_text', label: 'Extraer texto', icon: <FileCode2 className="w-3.5 h-3.5" /> },
     { id: 'metadata', label: 'Metadatos', icon: <Info className="w-3.5 h-3.5" /> },
     { id: 'translate', label: 'Traducir PDF', icon: <Languages className="w-3.5 h-3.5" /> },
+    { id: 'manga_translate', label: 'Traducir Manga', icon: <BookOpen className="w-3.5 h-3.5" /> },
   ];
 
-  const needsSourcePdf = activeTab !== 'jpg_to_pdf';
+  const needsSourcePdf = activeTab !== 'jpg_to_pdf' && activeTab !== 'manga_translate';
   const showSharedPageSelector =
     needsSourcePdf &&
     !!sourceBytes &&
@@ -2212,6 +2215,21 @@ export const ToolsHubView: React.FC<ToolsHubViewProps> = ({
                 </button>
               </div>
             </div>
+          )}
+
+          {/* TAB 11: MANGA TRANSLATE */}
+          {activeTab === 'manga_translate' && (
+            <MangaTranslatorPanel
+              currentPdfBytes={currentPdfBytes}
+              currentDocumentName={currentDocumentName}
+              currentPageCount={currentPageCount}
+              hasEditsOnCurrentDoc={hasEditsOnCurrentDoc}
+              onExportCurrentDocumentBytes={onExportCurrentDocumentBytes}
+              targetLanguages={TARGET_LANGUAGES}
+              onBusy={setBusyMessage}
+              onError={setErrorMsg}
+              onSuccess={setSuccessMsg}
+            />
           )}
         </div>
       </div>

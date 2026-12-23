@@ -9,7 +9,7 @@ import {
   FileText,
   AlertCircle,
   Upload,
-  Sparkles,
+  Stamp,
   FileCheck,
   CheckCircle2,
   FolderOpen,
@@ -49,6 +49,8 @@ import { MergePdfsView } from './components/MergePdfsView';
 import { ToolsHubView } from './components/ToolsHubView';
 import { PageNumbersModal } from './components/PageNumbersModal';
 import { GlobalFontSizeModal } from './components/GlobalFontSizeModal';
+import { useAuth } from './components/AuthGate';
+import { AccessControlModal } from './components/AccessControlModal';
 
 const DEFAULT_PAGE_NUMBERS: PageNumberConfig = {
   enabled: false,
@@ -62,6 +64,8 @@ const DEFAULT_PAGE_NUMBERS: PageNumberConfig = {
 };
 
 export default function App() {
+  const { user, isAdmin, signOutUser } = useAuth();
+  const [isAccessModalOpen, setIsAccessModalOpen] = useState(false);
   const [currentView, setCurrentView] = useState<AppView>('editor');
   const [documentId, setDocumentId] = useState<string>('');
   const [documentName, setDocumentName] = useState<string>('');
@@ -733,6 +737,10 @@ export default function App() {
         onCloseDocument={handleCloseDocument}
         isProcessing={isProcessing}
         editedItemsCount={totalModifiedTextCount}
+        userEmail={user.email}
+        isAdmin={isAdmin}
+        onOpenAccessModal={() => setIsAccessModalOpen(true)}
+        onSignOut={() => void signOutUser()}
       />
 
       {/* Success notice toast if present */}
@@ -934,7 +942,7 @@ export default function App() {
                 </div>
 
                 <div className="p-3 bg-slate-900/60 border border-slate-800 rounded-xl flex items-start gap-2.5">
-                  <Sparkles className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                  <Stamp className="w-4 h-4 text-[#00ff66] shrink-0 mt-0.5" />
                   <div>
                     <p className="text-xs font-semibold text-slate-200">Resaltar y Sellos</p>
                     <p className="text-[11px] text-slate-400 leading-tight">Sellos oficiales y pluma</p>
@@ -1035,6 +1043,14 @@ export default function App() {
         onApply={handleApplyGlobalFontSize}
         onResetOriginal={handleResetGlobalFontSize}
       />
+
+      {/* Admin Access Control Modal */}
+      {isAdmin && (
+        <AccessControlModal
+          isOpen={isAccessModalOpen}
+          onClose={() => setIsAccessModalOpen(false)}
+        />
+      )}
     </div>
   );
 }
