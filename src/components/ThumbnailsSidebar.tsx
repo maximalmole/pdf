@@ -38,7 +38,7 @@ export const ThumbnailsSidebar: React.FC<ThumbnailsSidebarProps> = ({
 }) => {
   if (isCollapsed) {
     return (
-      <div className="w-10 bg-[#0d131f] border-r border-slate-800 flex flex-col items-center py-3 shrink-0">
+      <div className="w-10 bg-[#040e07] border-r border-emerald-500/20 flex flex-col items-center py-3 shrink-0">
         <button
           onClick={onToggleCollapse}
           title="Expandir panel de páginas"
@@ -54,7 +54,7 @@ export const ThumbnailsSidebar: React.FC<ThumbnailsSidebarProps> = ({
   }
 
   return (
-    <aside className="w-64 bg-[#0d131f] border-r border-slate-800 flex flex-col h-full shrink-0 select-none">
+    <aside className="w-64 bg-[#040e07] border-r border-emerald-500/20 flex flex-col h-full shrink-0 select-none">
       {/* Header */}
       <div className="p-3 border-b border-slate-800/80 flex items-center justify-between">
         <div className="flex items-center gap-2">

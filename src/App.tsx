@@ -21,16 +21,20 @@ import {
 import type {
   AppView,
   ToolMode,
+  ToolsTab,
   LoadedPdfDocument,
   PageAnnotations,
   DocumentPage,
   FontFamilyType,
+  PageNumberConfig,
+  FormFieldAnnotation,
 } from './types/pdf';
 import {
   loadPdfDocument,
   generatePageThumbnail,
   exportEditedPdf,
   extractPageNativeTexts,
+  extractPageFormFields,
 } from './utils/pdfEngine';
 import {
   createSampleContractPdf,
@@ -42,6 +46,20 @@ import { ThumbnailsSidebar } from './components/ThumbnailsSidebar';
 import { PdfCanvasViewer } from './components/PdfCanvasViewer';
 import { SignatureModal } from './components/SignatureModal';
 import { MergePdfsView } from './components/MergePdfsView';
+import { ToolsHubView } from './components/ToolsHubView';
+import { PageNumbersModal } from './components/PageNumbersModal';
+import { GlobalFontSizeModal } from './components/GlobalFontSizeModal';
+
+const DEFAULT_PAGE_NUMBERS: PageNumberConfig = {
+  enabled: false,
+  position: 'bottom-center',
+  format: 'x_of_y',
+  startNumber: 1,
+  skipFirstPage: false,
+  fontSize: 10,
+  color: '#334155',
+  margin: 24,
+};
 
 export default function App() {
   const [currentView, setCurrentView] = useState<AppView>('editor');
@@ -68,8 +86,12 @@ export default function App() {
 
   // Modals & Panels
   const [isSignatureModalOpen, setIsSignatureModalOpen] = useState(false);
-  const [signatureModalInitialTab, setSignatureModalInitialTab] = useState<'signature' | 'stamp'>('signature');
+  const [signatureModalInitialTab, setSignatureModalInitialTab] = useState<'signature' | 'stamp' | 'image_stamp'>('signature');
   const [isThumbnailsCollapsed, setIsThumbnailsCollapsed] = useState(false);
+  const [activeToolsTab, setActiveToolsTab] = useState<ToolsTab>('split');
+  const [pageNumbers, setPageNumbers] = useState<PageNumberConfig>(DEFAULT_PAGE_NUMBERS);
+  const [isPageNumbersModalOpen, setIsPageNumbersModalOpen] = useState(false);
+  const [isGlobalFontModalOpen, setIsGlobalFontModalOpen] = useState(false);
 
   // Drag over state for whole page
   const [isDraggingFile, setIsDraggingFile] = useState(false);
@@ -129,6 +151,7 @@ export default function App() {
         // 1. Completely reset old document annotations and thumbnails!
         setAllAnnotations({});
         setThumbnails({});
+        setPageNumbers(DEFAULT_PAGE_NUMBERS);
         setDocumentId(newDocId);
         setPdfBytes(bytes);
         setDocumentName(name);
@@ -181,6 +204,7 @@ export default function App() {
     setAllAnnotations({});
     setThumbnails({});
     setDocumentId('');
+    setPageNumbers(DEFAULT_PAGE_NUMBERS);
     setErrorNotice(null);
     setSuccessNotice(null);
   };
@@ -276,18 +300,31 @@ export default function App() {
     }));
   };
 
-  // Add signature (stored in PDF points)
-  const handleSaveSignature = (dataUrl: string, label?: string) => {
+  // Add signature (stored in PDF points, preserving exact natural aspect ratio)
+  const handleSaveSignature = (
+    dataUrl: string,
+    label?: string,
+    naturalWidth?: number,
+    naturalHeight?: number
+  ) => {
     const currentPage = pages[activePageIndex];
     if (!currentPage) return;
     const currentAnn = getPageAnnotations(currentPage.pageNumber);
+
+    let width = 150;
+    let height = 60;
+    if (naturalWidth && naturalHeight && naturalWidth > 0 && naturalHeight > 0) {
+      const ratio = naturalHeight / naturalWidth;
+      width = 160;
+      height = Math.max(24, Math.min(140, Math.round(width * ratio)));
+    }
 
     const newSig = {
       id: `sig-${Date.now()}`,
       x: 100, // points
       y: 200, // points
-      width: 150,
-      height: 60,
+      width,
+      height,
       dataUrl,
       label,
     };
@@ -297,6 +334,8 @@ export default function App() {
       signatures: [...currentAnn.signatures, newSig],
     });
     setActiveTool('select');
+    setSuccessNotice('Firma insertada. Arrástrala o redimensiónala desde la esquina inferior derecha.');
+    setTimeout(() => setSuccessNotice(null), 4000);
   };
 
   // Add official stamp (stored in PDF points)
@@ -321,6 +360,203 @@ export default function App() {
       stamps: [...currentAnn.stamps, newStamp],
     });
     setActiveTool('select');
+  };
+
+  // Add PNG / Image stamp preserving natural aspect ratio
+  const handleSaveImageStamp = (dataUrl: string, naturalWidth: number, naturalHeight: number) => {
+    const currentPage = pages[activePageIndex];
+    if (!currentPage) return;
+    const currentAnn = getPageAnnotations(currentPage.pageNumber);
+
+    const maxW = 140;
+    const ratio = naturalWidth > 0 && naturalHeight > 0 ? naturalHeight / naturalWidth : 1;
+    const width = maxW;
+    const height = Math.max(24, Math.min(220, Math.round(maxW * ratio)));
+
+    const newImg = {
+      id: `img-stamp-${Date.now()}`,
+      x: 120,
+      y: 140,
+      width,
+      height,
+      dataUrl,
+    };
+
+    handleUpdateActivePageAnnotations({
+      ...currentAnn,
+      images: [...currentAnn.images, newImg],
+    });
+    setActiveTool('select');
+    setSuccessNotice('Sello PNG insertado. Puedes moverlo o cambiar su tamaño libremente.');
+    setTimeout(() => setSuccessNotice(null), 4000);
+  };
+
+  // Select tool with automatic form-field detection when entering 'form_fill'
+  const handleSelectTool = async (tool: ToolMode) => {
+    setActiveTool(tool);
+    if (tool === 'form_fill' && pdfBytes && pages[activePageIndex]) {
+      const pNum = pages[activePageIndex].pageNumber;
+      const existing = getPageAnnotations(pNum);
+      if (!existing.formFields || existing.formFields.length === 0) {
+        try {
+          const detected = await extractPageFormFields(pdfBytes, pNum);
+          setAllAnnotations((prev) => {
+            const cur = prev[pNum] || {
+              texts: [],
+              drawings: [],
+              signatures: [],
+              stamps: [],
+              redactions: [],
+              images: [],
+              nativeTexts: [],
+            };
+            return {
+              ...prev,
+              [pNum]: { ...cur, formFields: detected },
+            };
+          });
+          if (detected.length > 0) {
+            setSuccessNotice(`Se detectaron ${detected.length} ${detected.length === 1 ? 'campo' : 'campos'} de formulario en la página ${pNum}.`);
+          } else {
+            setSuccessNotice('No se detectaron campos automáticos. Haz clic en cualquier parte de la hoja para crear un campo editable.');
+          }
+          setTimeout(() => setSuccessNotice(null), 5000);
+        } catch (err: any) {
+          setErrorNotice(err?.message || 'Error detectando campos de formulario.');
+        }
+      }
+    }
+  };
+
+  // Add manual fillable field when user clicks empty canvas in form_fill mode
+  const handleAddManualFormField = (ptX: number, ptY: number) => {
+    const currentPage = pages[activePageIndex];
+    if (!currentPage) return;
+    const currentAnn = getPageAnnotations(currentPage.pageNumber);
+    const newField: FormFieldAnnotation = {
+      id: `manual-ff-${Date.now()}`,
+      source: 'manual',
+      type: 'text',
+      x: Math.max(4, ptX - 4),
+      y: Math.max(4, ptY - 9),
+      width: 140,
+      height: 18,
+      value: '',
+      fontSize: 10,
+      textColor: '#0f172a',
+      placeholder: 'Escribe aquí...',
+      label: 'Campo de texto manual',
+    };
+    handleUpdateActivePageAnnotations({
+      ...currentAnn,
+      formFields: [...(currentAnn.formFields || []), newField],
+    });
+  };
+
+  // Batch resize font size across active page or entire document
+  const handleApplyGlobalFontSize = async (options: {
+    mode: 'delta' | 'fixed';
+    value: number;
+    scope: 'all' | 'current';
+    includeAddedTexts: boolean;
+  }) => {
+    if (!pdfBytes || pages.length === 0) return;
+    setIsProcessing(true);
+    setErrorNotice(null);
+    try {
+      const targetPageNums =
+        options.scope === 'current' && pages[activePageIndex]
+          ? [pages[activePageIndex].pageNumber]
+          : Array.from(new Set(pages.map((p) => p.pageNumber)));
+
+      const nextAnnotations: Record<number, PageAnnotations> = { ...allAnnotations };
+      let updatedCount = 0;
+
+      for (const pNum of targetPageNums) {
+        const cur: PageAnnotations = nextAnnotations[pNum] || {
+          texts: [],
+          drawings: [],
+          signatures: [],
+          stamps: [],
+          redactions: [],
+          images: [],
+          nativeTexts: [],
+        };
+
+        let nativeTexts = cur.nativeTexts && cur.nativeTexts.length > 0
+          ? cur.nativeTexts
+          : await extractPageNativeTexts(pdfBytes, pNum);
+
+        nativeTexts = nativeTexts.map((nt) => {
+          const orig = nt.originalFontSize ?? nt.fontSize;
+          const nextSize =
+            options.mode === 'fixed'
+              ? options.value
+              : Math.min(48, Math.max(6, Number((nt.fontSize + options.value).toFixed(1))));
+          if (nextSize !== nt.fontSize) updatedCount++;
+          return {
+            ...nt,
+            originalFontSize: orig,
+            fontSize: nextSize,
+            isModified: nextSize !== orig || nt.currentText !== nt.originalText || Boolean(nt.isDeleted),
+          };
+        });
+
+        let texts = cur.texts;
+        if (options.includeAddedTexts && texts.length > 0) {
+          texts = texts.map((t) => {
+            const nextSize =
+              options.mode === 'fixed'
+                ? options.value
+                : Math.min(72, Math.max(6, Math.round(t.fontSize + options.value)));
+            return { ...t, fontSize: nextSize };
+          });
+        }
+
+        nextAnnotations[pNum] = { ...cur, nativeTexts, texts };
+      }
+
+      setAllAnnotations(nextAnnotations);
+      setSuccessNotice(
+        options.mode === 'fixed'
+          ? `Tamaño unificado a ${options.value} pt (${updatedCount} textos actualizados).`
+          : `Tamaño ajustado en ${options.value > 0 ? `+${options.value}` : options.value} pt (${updatedCount} textos actualizados).`
+      );
+      setTimeout(() => setSuccessNotice(null), 5000);
+    } catch (err: any) {
+      setErrorNotice(err?.message || 'Error ajustando tamaños de letra.');
+    } finally {
+      setIsProcessing(false);
+    }
+  };
+
+  const handleResetGlobalFontSize = (scope: 'all' | 'current') => {
+    const targetPageNums =
+      scope === 'current' && pages[activePageIndex]
+        ? new Set([pages[activePageIndex].pageNumber])
+        : new Set(pages.map((p) => p.pageNumber));
+
+    setAllAnnotations((prev) => {
+      const next = { ...prev };
+      for (const pNum of targetPageNums) {
+        const cur = next[pNum];
+        if (!cur?.nativeTexts) continue;
+        next[pNum] = {
+          ...cur,
+          nativeTexts: cur.nativeTexts.map((nt) => {
+            const orig = nt.originalFontSize ?? nt.fontSize;
+            return {
+              ...nt,
+              fontSize: orig,
+              isModified: nt.currentText !== nt.originalText || Boolean(nt.isDeleted),
+            };
+          }),
+        };
+      }
+      return next;
+    });
+    setSuccessNotice('Tamaños de letra restaurados a los originales del PDF.');
+    setTimeout(() => setSuccessNotice(null), 4000);
   };
 
   // Add image overlay (stored in PDF points)
@@ -378,7 +614,7 @@ export default function App() {
     if (!pdfBytes || pages.length === 0) return;
     setIsProcessing(true);
     try {
-      const outBytes = await exportEditedPdf(pdfBytes, pages, allAnnotations);
+      const outBytes = await exportEditedPdf(pdfBytes, pages, allAnnotations, pageNumbers);
       const filename = `Editado_${documentName.replace(/\.pdf$/i, '')}.pdf`;
       const blob = new Blob([new Uint8Array(outBytes).buffer as ArrayBuffer], { type: 'application/pdf' });
       
@@ -443,10 +679,12 @@ export default function App() {
 
   // Detect if the currently open document has any unsaved edits or page modifications
   const hasEditsOnCurrentDoc =
+    pageNumbers.enabled ||
     pages.some((p, idx) => p.rotation !== 0 || p.pageNumber !== idx + 1) ||
     Object.values(allAnnotations).some(
       (ann) =>
         (ann.nativeTexts?.some((nt) => nt.isModified || nt.isDeleted) ?? false) ||
+        (ann.formFields?.some((ff) => (ff.value && ff.value.trim().length > 0) || ff.checked) ?? false) ||
         ann.texts.length > 0 ||
         ann.drawings.length > 0 ||
         ann.signatures.length > 0 ||
@@ -459,7 +697,7 @@ export default function App() {
     if (!pdfBytes || pages.length === 0) {
       throw new Error('No hay documento abierto para exportar.');
     }
-    return await exportEditedPdf(pdfBytes, pages, allAnnotations);
+    return await exportEditedPdf(pdfBytes, pages, allAnnotations, pageNumbers);
   };
 
   const handleOpenMergedInEditor = async (bytes: Uint8Array, filename: string) => {
@@ -471,7 +709,7 @@ export default function App() {
       onDragOver={handleDragOver}
       onDragLeave={handleDragLeave}
       onDrop={handleDrop}
-      className="flex flex-col h-screen w-screen overflow-hidden bg-[#0b0f17] text-slate-100 font-sans relative"
+      className="flex flex-col h-screen w-screen overflow-hidden bg-[#030804] text-emerald-50 font-sans relative"
     >
       {/* Drag & drop visual overlay */}
       {isDraggingFile && currentView === 'editor' && (
@@ -537,7 +775,7 @@ export default function App() {
               {/* Tool Palette */}
               <Toolbar
                 activeTool={activeTool}
-                onSelectTool={setActiveTool}
+                onSelectTool={handleSelectTool}
                 selectedColor={selectedColor}
                 onColorChange={setSelectedColor}
                 strokeWidth={strokeWidth}
@@ -567,6 +805,14 @@ export default function App() {
                 onUndoLastDrawing={handleUndoLastDrawing}
                 canUndo={!!activeAnn && activeAnn.drawings.length > 0}
                 modifiedCount={activeAnn?.nativeTexts?.filter((t) => t.isModified).length || 0}
+                formFieldsCount={activeAnn?.formFields?.length || 0}
+                pageNumbersEnabled={pageNumbers.enabled}
+                onOpenPageNumbersModal={() => setIsPageNumbersModalOpen(true)}
+                onOpenGlobalFontModal={() => setIsGlobalFontModalOpen(true)}
+                onOpenTranslateTool={() => {
+                  setActiveToolsTab('translate');
+                  setCurrentView('tools');
+                }}
               />
 
               {/* Editor Body: Left Thumbnails + Center Canvas */}
@@ -606,6 +852,9 @@ export default function App() {
                     textBgColor={textBgColor}
                     annotations={activeAnn}
                     onUpdateAnnotations={handleUpdateActivePageAnnotations}
+                    pageNumbers={pageNumbers}
+                    pageIndex0={activePageIndex}
+                    onAddManualFormField={handleAddManualFormField}
                   />
                 ) : (
                   <div className="flex-1 flex flex-col items-center justify-center p-8 text-center text-slate-500">
@@ -616,28 +865,30 @@ export default function App() {
               </div>
             </div>
           ) : (
-            /* Welcome / Upload Screen - Direct focus on user's own PDF */
-            <div className="flex-1 flex flex-col items-center justify-center p-6 max-w-4xl mx-auto text-center w-full">
-              <input
-                type="file"
-                ref={welcomeFileInputRef}
-                onChange={(e) => {
-                  if (e.target.files && e.target.files[0]) {
-                    handleUploadPdf(e.target.files[0]);
-                    e.target.value = '';
-                  }
-                }}
-                accept="application/pdf"
-                className="hidden"
-              />
+            /* Welcome / Upload Screen - Lunaider PDF Editor Matrix Theme */
+            <div className="flex-1 flex flex-col items-center justify-center p-6 text-center w-full relative matrix-grid-bg overflow-y-auto">
+              <div className="max-w-4xl mx-auto flex flex-col items-center justify-center w-full">
+                <input
+                  type="file"
+                  ref={welcomeFileInputRef}
+                  onChange={(e) => {
+                    if (e.target.files && e.target.files[0]) {
+                      handleUploadPdf(e.target.files[0]);
+                      e.target.value = '';
+                    }
+                  }}
+                  accept="application/pdf"
+                  className="hidden"
+                />
 
-              <div className="w-16 h-16 rounded-2xl bg-gradient-to-tr from-indigo-600 to-blue-500 flex items-center justify-center text-white shadow-xl shadow-indigo-600/30 mb-6">
-                <FileText className="w-8 h-8" />
-              </div>
+                <div className="w-16 h-16 rounded-2xl bg-gradient-to-tr from-[#0a8f45] to-[#00ff66] flex items-center justify-center text-[#021409] shadow-[0_0_28px_rgba(0,255,102,0.38)] mb-6">
+                  <FileText className="w-8 h-8 stroke-[2.2]" />
+                </div>
 
-              <h1 className="text-3xl md:text-4xl font-extrabold text-white tracking-tight mb-3">
-                Editor de PDF Profesional
-              </h1>
+                <h1 className="text-3xl md:text-5xl font-extrabold text-white tracking-tight mb-3 font-mono">
+                  <span className="text-[#00ff66] matrix-text-glow">Lunaider</span>{' '}
+                  <span>PDF Editor</span>
+                </h1>
               <p className="text-slate-400 text-sm md:text-base max-w-xl mb-8 leading-relaxed">
                 Edita textos existentes directamente en el documento con posición exacta, agrega firmas digitales, notas, sellos y reorganiza tus páginas.
               </p>
@@ -716,6 +967,7 @@ export default function App() {
                   Factura de ejemplo
                 </button>
               </div>
+              </div>
             </div>
           )}
         </>
@@ -732,13 +984,56 @@ export default function App() {
         />
       )}
 
-      {/* Signature & Stamp Modal */}
+      {currentView === 'tools' && (
+        <ToolsHubView
+          activeTab={activeToolsTab}
+          onTabChange={setActiveToolsTab}
+          currentPdfBytes={pdfBytes}
+          currentDocumentName={documentName || 'Documento.pdf'}
+          currentPageCount={pages.length}
+          currentActivePageNumber={activePage?.pageNumber || 1}
+          hasEditsOnCurrentDoc={hasEditsOnCurrentDoc}
+          onExportCurrentDocumentBytes={handleExportCurrentDocumentBytes}
+          onOpenInEditor={handleOpenMergedInEditor}
+        />
+      )}
+
+      {/* Signature, Official Stamp & PNG Stamp Modal */}
       <SignatureModal
         isOpen={isSignatureModalOpen}
         onClose={() => setIsSignatureModalOpen(false)}
         onSaveSignature={handleSaveSignature}
         onSaveStamp={handleSaveStamp}
+        onSaveImageStamp={handleSaveImageStamp}
         initialTab={signatureModalInitialTab}
+      />
+
+      {/* Page Numbers Modal */}
+      <PageNumbersModal
+        isOpen={isPageNumbersModalOpen}
+        onClose={() => setIsPageNumbersModalOpen(false)}
+        config={pageNumbers}
+        totalPages={Math.max(1, pages.length)}
+        onApply={(next) => {
+          setPageNumbers(next);
+          setSuccessNotice('Números de página aplicados. Se incluirán automáticamente al guardar el PDF.');
+          setTimeout(() => setSuccessNotice(null), 4000);
+        }}
+        onRemove={() => {
+          setPageNumbers((prev) => ({ ...prev, enabled: false }));
+          setSuccessNotice('Números de página quitados.');
+          setTimeout(() => setSuccessNotice(null), 3000);
+        }}
+      />
+
+      {/* Global Font Size Modal */}
+      <GlobalFontSizeModal
+        isOpen={isGlobalFontModalOpen}
+        onClose={() => setIsGlobalFontModalOpen(false)}
+        totalPages={Math.max(1, pages.length)}
+        activePageNumber={activePage?.pageNumber || 1}
+        onApply={handleApplyGlobalFontSize}
+        onResetOriginal={handleResetGlobalFontSize}
       />
     </div>
   );

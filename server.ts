@@ -30,89 +30,157 @@ if (apiKey) {
   });
 }
 
+const ALLOWED_TARGET_LANGUAGES: Record<string, string> = {
+  es: 'Español',
+  en: 'Inglés',
+  fr: 'Francés',
+  de: 'Alemán',
+  pt: 'Portugués',
+  it: 'Italiano',
+  zh: 'Chino Simplificado',
+  ja: 'Japonés',
+  ko: 'Coreano',
+  ar: 'Árabe',
+  ru: 'Ruso',
+};
+
 // API: Check AI status
 app.get('/api/ai/status', (_req, res) => {
   res.json({
     available: !!ai,
-    model: 'gemini-3.8-flash',
+    model: 'gemini-helium',
   });
 });
 
-// API: Smart PDF to Doc structure converter using Gemini 3.8 Flash
-app.post('/api/pdf/smart-convert', async (req, res) => {
+// API: Translate PDF text blocks using Gemini Interactions API (gemini-helium)
+app.post('/api/pdf/translate', async (req, res) => {
   try {
-    const { rawText, documentTitle, mode = 'full' } = req.body;
-
-    if (!rawText || typeof rawText !== 'string' || rawText.trim().length === 0) {
-      return res.status(400).json({ error: 'rawText es requerido' });
-    }
-
     if (!ai) {
-      return res.status(200).json({
-        fallback: true,
-        message: 'Gemini no configurado, utilizando extracción directa.',
+      return res.status(503).json({
+        error:
+          'El servicio de traducción no está disponible en este momento porque no hay una clave de API configurada en Settings > Secrets.',
       });
     }
 
-    const prompt = `Actúa como un experto en digitalización y maquetación de documentos (PDF a Microsoft Word / Google Docs).
-Analiza el siguiente texto extraído de un archivo PDF y reestructúralo en un documento limpio, elegante y profesional.
+    const { items, targetLanguage, sourceLanguage = 'auto' } = req.body ?? {};
 
-Instrucciones:
-1. Identifica el Título principal del documento, subtítulos y autores/fechas si existen.
-2. Identifica secciones y encabézalos lógicos (h1, h2, h3).
-3. Agrupa oraciones rotas o saltos de línea huérfanos en párrafos fluidos y bien redactados.
-4. Si detectas listas numeradas o con viñetas, mantén su orden.
-5. Si detectas tablas o datos tabulares (como precios, fechas, columnas), reconstrúyelas con formato estructurado (filas y columnas).
-6. Elimina números de página sueltos o encabezados/pies de página repetitivos que ensucian el texto.
-7. Genera un JSON estricto con la siguiente estructura:
-{
-  "title": "Título del Documento",
-  "subtitle": "Subtítulo o descripción breve si existe",
-  "documentType": "contrato | factura | informe | manual | carta | otro",
-  "summary": "Resumen ejecutivo de 2 oraciones del documento",
-  "elements": [
-    { "type": "heading1", "text": "Título Sección" },
-    { "type": "paragraph", "text": "Contenido del párrafo..." },
-    { "type": "heading2", "text": "Subsección" },
-    { "type": "bullet_list", "items": ["Punto 1", "Punto 2"] },
-    { "type": "table", "headers": ["Columna 1", "Columna 2"], "rows": [["Dato 1", "Dato 2"], ["Dato 3", "Dato 4"]] },
-    { "type": "callout", "text": "Nota o cláusula importante destacada" }
-  ]
-}
-
-Texto extraído del PDF:
-"""
-${rawText.slice(0, 35000)}
-"""`;
-
-    const response = await ai.models.generateContent({
-      model: 'gemini-3.8-flash',
-      contents: prompt,
-      config: {
-        responseMimeType: 'application/json',
-        temperature: 0.2,
-      },
-    });
-
-    const textOutput = response.text || '{}';
-    let parsedData;
-    try {
-      parsedData = JSON.parse(textOutput);
-    } catch {
-      parsedData = {
-        title: documentTitle || 'Documento Convertido',
-        elements: [{ type: 'paragraph', text: rawText }],
-      };
+    if (typeof targetLanguage !== 'string' || !ALLOWED_TARGET_LANGUAGES[targetLanguage]) {
+      return res.status(400).json({ error: 'Idioma de destino no válido.' });
     }
 
+    if (!Array.isArray(items) || items.length === 0) {
+      return res.status(400).json({ error: 'Se requiere al menos un bloque de texto para traducir.' });
+    }
+
+    if (items.length > 250) {
+      return res.status(400).json({ error: 'Demasiados bloques en una sola solicitud (máximo 250).' });
+    }
+
+    const sanitizedItems: { id: string; text: string }[] = [];
+    for (const raw of items) {
+      if (!raw || typeof raw.id !== 'string' || typeof raw.text !== 'string') continue;
+      const trimmed = raw.text.trim();
+      if (!trimmed) continue;
+      sanitizedItems.push({
+        id: raw.id.slice(0, 120),
+        text: trimmed.slice(0, 4000),
+      });
+    }
+
+    if (sanitizedItems.length === 0) {
+      return res.status(400).json({ error: 'No se encontró texto válido para traducir.' });
+    }
+
+    const targetLabel = ALLOWED_TARGET_LANGUAGES[targetLanguage];
+    const sourceLabel =
+      typeof sourceLanguage === 'string' && ALLOWED_TARGET_LANGUAGES[sourceLanguage]
+        ? ALLOWED_TARGET_LANGUAGES[sourceLanguage]
+        : 'detección automática';
+
+    const translateWithRetry = async () => {
+      const maxAttempts = 2;
+      let lastError: any;
+      for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+        try {
+          return await ai!.interactions.create({
+            model: 'gemini-helium',
+            system_instruction: `Eres un traductor profesional de documentos PDF. Traduce cada bloque de texto del idioma origen (${sourceLabel}) al idioma destino (${targetLabel}). Conserva nombres propios, números, fechas, códigos, monedas, URLs y abreviaturas técnicas. Mantén una longitud similar a la original cuando sea posible para respetar el diseño del PDF. Devuelve exclusivamente un JSON válido que siga el esquema solicitado, manteniendo exactamente el mismo "id" de cada bloque.`,
+            input: JSON.stringify(sanitizedItems),
+            generation_config: {
+              thinking_level: 'low',
+            },
+            store: false,
+            response_format: {
+              type: 'text',
+              mime_type: 'application/json',
+              schema: {
+                type: 'object',
+                properties: {
+                  translations: {
+                    type: 'array',
+                    items: {
+                      type: 'object',
+                      properties: {
+                        id: { type: 'string' },
+                        translatedText: { type: 'string' },
+                      },
+                      required: ['id', 'translatedText'],
+                    },
+                  },
+                },
+                required: ['translations'],
+              },
+            },
+          });
+        } catch (err: any) {
+          lastError = err;
+          const status = err?.status || err?.code;
+          if (attempt < maxAttempts && (status === 429 || (typeof status === 'number' && status >= 500))) {
+            await new Promise((r) => setTimeout(r, 800 * attempt));
+            continue;
+          }
+          throw err;
+        }
+      }
+      throw lastError;
+    };
+
+    const interaction = await translateWithRetry();
+    const rawOutput = interaction.output_text?.trim();
+    if (!rawOutput) {
+      return res.status(502).json({ error: 'El servicio de traducción no devolvió resultados.' });
+    }
+
+    let parsed: { translations?: { id: string; translatedText: string }[] };
+    try {
+      parsed = JSON.parse(rawOutput);
+    } catch {
+      return res.status(502).json({ error: 'No se pudo interpretar la respuesta de traducción.' });
+    }
+
+    const translations = Array.isArray(parsed.translations) ? parsed.translations : [];
     return res.json({
       success: true,
-      data: parsedData,
+      targetLanguage,
+      translations,
     });
   } catch (error: any) {
-    console.error('Error en smart-convert:', error);
+    console.error('Error en /api/pdf/translate:', error);
+    const status = error?.status || error?.response?.status;
+    if (status === 403 || status === 400) {
+      return res.status(status).json({
+        error:
+          'No se pudo autenticar con el servicio de traducción. Verifica tu clave de API en el panel Settings > Secrets.',
+      });
+    }
+    if (status === 429) {
+      return res.status(429).json({
+        error:
+          'Se alcanzó el límite de solicitudes de traducción. Espera unos segundos o revisa tu cuota en Settings > Secrets.',
+      });
+    }
     return res.status(500).json({
-      error: error.message || 'Error procesando el documento con IA',
+      error: error?.message || 'Error al traducir el documento.',
     });
   }
 });

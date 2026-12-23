@@ -19,6 +19,10 @@ import {
   Palette,
   Pipette,
   Check,
+  ClipboardEdit,
+  Hash,
+  ALargeSmall,
+  Languages,
 } from 'lucide-react';
 import type { ToolMode, FontFamilyType } from '../types/pdf';
 
@@ -49,6 +53,11 @@ interface ToolbarProps {
   onUndoLastDrawing: () => void;
   canUndo: boolean;
   modifiedCount?: number;
+  formFieldsCount?: number;
+  pageNumbersEnabled?: boolean;
+  onOpenPageNumbersModal?: () => void;
+  onOpenGlobalFontModal?: () => void;
+  onOpenTranslateTool?: () => void;
 }
 
 const COLOR_PALETTE = [
@@ -106,6 +115,11 @@ export const Toolbar: React.FC<ToolbarProps> = ({
   onUndoLastDrawing,
   canUndo,
   modifiedCount = 0,
+  formFieldsCount = 0,
+  pageNumbersEnabled = false,
+  onOpenPageNumbersModal,
+  onOpenGlobalFontModal,
+  onOpenTranslateTool,
 }) => {
   const imageInputRef = useRef<HTMLInputElement>(null);
   const colorPickerRef = useRef<HTMLInputElement>(null);
@@ -119,9 +133,9 @@ export const Toolbar: React.FC<ToolbarProps> = ({
   const isTextMode = activeTool === 'text' || activeTool === 'edit_native_text';
 
   return (
-    <div className="bg-[#111827] border-b border-slate-800 px-3 py-2 flex flex-wrap items-center justify-between gap-2.5 text-xs z-20 shadow-sm">
+    <div className="bg-[#051008] border-b border-emerald-500/20 px-3 py-2 flex flex-wrap items-center justify-between gap-2.5 text-xs z-20 shadow-sm">
       {/* Primary Tool buttons */}
-      <div className="flex items-center gap-1 bg-slate-900/90 p-1 rounded-lg border border-slate-800 shrink-0">
+      <div className="flex flex-wrap items-center gap-1 bg-slate-900/90 p-1 rounded-lg border border-slate-800">
         {/* Native Text Direct Editor Mode */}
         <button
           onClick={() => onSelectTool('edit_native_text')}
@@ -249,6 +263,62 @@ export const Toolbar: React.FC<ToolbarProps> = ({
           <ImageIcon className="w-3.5 h-3.5" />
           <span className="hidden lg:inline">Imagen</span>
         </button>
+
+        <div className="h-4 w-px bg-slate-800 mx-0.5 hidden sm:block" />
+
+        <button
+          onClick={() => onSelectTool('form_fill')}
+          title="Detectar y llenar campos de formulario (o haz clic en un espacio en blanco para crear un campo)"
+          className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-md font-medium transition-colors ${
+            activeTool === 'form_fill'
+              ? 'bg-cyan-600 text-white shadow-sm'
+              : 'text-cyan-400 hover:text-cyan-300 hover:bg-cyan-950/30'
+          }`}
+        >
+          <ClipboardEdit className="w-3.5 h-3.5" />
+          <span className="hidden sm:inline">Formularios</span>
+          {formFieldsCount > 0 && (
+            <span className="px-1.5 py-0.2 bg-cyan-500/30 border border-cyan-400/50 text-[10px] text-white rounded-full font-mono">
+              {formFieldsCount}
+            </span>
+          )}
+        </button>
+
+        {onOpenPageNumbersModal && (
+          <button
+            onClick={onOpenPageNumbersModal}
+            title="Agregar o editar números de página"
+            className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-md font-medium text-slate-300 hover:text-white hover:bg-slate-800 transition-colors relative"
+          >
+            <Hash className="w-3.5 h-3.5 text-indigo-400" />
+            <span className="hidden xl:inline">Núm. Página</span>
+            {pageNumbersEnabled && (
+              <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" title="Numeración activa" />
+            )}
+          </button>
+        )}
+
+        {onOpenGlobalFontModal && (
+          <button
+            onClick={onOpenGlobalFontModal}
+            title="Modificar en automático el tamaño de letra de todo el documento"
+            className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-md font-medium text-slate-300 hover:text-white hover:bg-slate-800 transition-colors"
+          >
+            <ALargeSmall className="w-3.5 h-3.5 text-amber-400" />
+            <span className="hidden xl:inline">Tamaño Global</span>
+          </button>
+        )}
+
+        {onOpenTranslateTool && (
+          <button
+            onClick={onOpenTranslateTool}
+            title="Traducir el PDF a otro idioma"
+            className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-md font-medium text-indigo-300 hover:text-white hover:bg-indigo-950/50 transition-colors"
+          >
+            <Languages className="w-3.5 h-3.5" />
+            <span className="hidden xl:inline">Traducir</span>
+          </button>
+        )}
       </div>
 
       {/* Secondary Context Controls (Color, Typography, Size, Background, Formatting) */}

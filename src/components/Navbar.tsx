@@ -9,6 +9,7 @@ import {
   Sparkles,
   X,
   FolderOpen,
+  Wrench,
 } from 'lucide-react';
 import type { AppView } from '../types/pdf';
 
@@ -62,15 +63,16 @@ export const Navbar: React.FC<NavbarProps> = ({
   };
 
   return (
-    <header className="h-16 px-4 md:px-6 bg-[#0f172a] border-b border-slate-800/80 flex items-center justify-between z-30 shrink-0">
+    <header className="h-16 px-4 md:px-6 bg-[#040d07] border-b border-emerald-500/25 flex items-center justify-between z-30 shrink-0 shadow-[0_1px_20px_rgba(0,255,102,0.06)]">
       {/* Zone 1: Wordmark & Active Document Badge */}
       <div className="flex items-center gap-3">
-        <a href="/" className="flex items-center gap-2 group">
-          <div className="w-8 h-8 rounded-lg bg-gradient-to-br from-indigo-500 to-blue-600 flex items-center justify-center text-white shadow-md shadow-indigo-500/20 group-hover:scale-105 transition-transform">
-            <FileText className="w-4 h-4" />
+        <a href="/" className="flex items-center gap-2.5 group">
+          <div className="w-8 h-8 rounded-lg bg-gradient-to-br from-[#00ff66] to-[#0a8f45] flex items-center justify-center text-[#021409] shadow-[0_0_16px_rgba(0,255,102,0.35)] group-hover:scale-105 transition-transform">
+            <FileText className="w-4 h-4 stroke-[2.4]" />
           </div>
-          <span className="text-lg font-bold tracking-tight text-white hidden sm:inline">
-            DocuMorph
+          <span className="text-base md:text-lg font-bold tracking-tight text-white hidden sm:inline font-mono">
+            <span className="text-[#00ff66] matrix-text-glow">Lunaider</span>{' '}
+            <span className="text-emerald-100 font-semibold">PDF Editor</span>
           </span>
         </a>
 
@@ -126,6 +128,18 @@ export const Navbar: React.FC<NavbarProps> = ({
         >
           <Layers className="w-3.5 h-3.5" />
           <span>Combinar PDFs</span>
+        </button>
+
+        <button
+          onClick={() => onViewChange('tools')}
+          className={`flex items-center gap-2 px-3.5 py-1.5 text-xs font-semibold rounded-md transition-all whitespace-nowrap ${
+            currentView === 'tools'
+              ? 'bg-indigo-600 text-white shadow-sm'
+              : 'text-slate-400 hover:text-slate-200'
+          }`}
+        >
+          <Wrench className="w-3.5 h-3.5" />
+          <span>Herramientas</span>
         </button>
       </nav>
 

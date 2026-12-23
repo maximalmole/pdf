@@ -1,5 +1,6 @@
 import * as pdfjsLib from 'pdfjs-dist';
 import { PDFDocument, degrees, rgb, StandardFonts } from 'pdf-lib';
+import PptxGenJS from 'pptxgenjs';
 import type {
   DocumentPage,
   LoadedPdfDocument,
@@ -9,6 +10,10 @@ import type {
   FontFamilyType,
   StructuredDocument,
   StructuredDocElement,
+  FormFieldAnnotation,
+  PageNumberConfig,
+  WatermarkConfig,
+  PdfMetadataInfo,
 } from '../types/pdf';
 
 // Configure pdfjs worker once
@@ -196,6 +201,7 @@ export async function extractPageNativeTexts(
           pdfWidth: Math.max(totalWidth, trimmed.length * first.fontSize * 0.5),
           pdfHeight: first.height || first.fontSize,
           fontSize: first.fontSize,
+          originalFontSize: first.fontSize,
           fontName: first.fontName,
           fontFamily: detectedFamily,
           isBold,
@@ -584,16 +590,592 @@ function rasterizeDrawingsToPng(
 }
 
 /**
+ * Formats a page number string from a 0-based page index and config.
+ * Shared between live viewer preview and final PDF export.
+ */
+export function formatPageNumberText(
+  pageIndex0: number,
+  totalPages: number,
+  config: PageNumberConfig
+): string {
+  const num = config.startNumber + pageIndex0;
+  const totalDisplay = config.startNumber + totalPages - 1;
+  switch (config.format) {
+    case 'number':
+      return `${num}`;
+    case 'x_of_y':
+      return `${num} / ${totalDisplay}`;
+    case 'page_x':
+      return `Página ${num}`;
+    case 'page_x_of_y':
+      return `Página ${num} de ${totalDisplay}`;
+    case 'dash_x':
+      return `- ${num} -`;
+    default:
+      return `${num}`;
+  }
+}
+
+/**
+ * Parses a range string like "1-3, 5, 8-10" into unique 1-indexed page numbers.
+ */
+export function parsePageRanges(rangeStr: string, totalPages: number): number[] {
+  const result: number[] = [];
+  const seen = new Set<number>();
+  const parts = rangeStr.split(/[,;\s]+/).filter(Boolean);
+
+  for (const part of parts) {
+    const dashMatch = part.match(/^(\d+)-(\d+)$/);
+    if (dashMatch) {
+      const start = Math.max(1, parseInt(dashMatch[1], 10));
+      const end = Math.min(totalPages, parseInt(dashMatch[2], 10));
+      const step = start <= end ? 1 : -1;
+      for (let p = start; step === 1 ? p <= end : p >= end; p += step) {
+        if (p >= 1 && p <= totalPages && !seen.has(p)) {
+          seen.add(p);
+          result.push(p);
+        }
+      }
+    } else if (/^\d+$/.test(part)) {
+      const p = parseInt(part, 10);
+      if (p >= 1 && p <= totalPages && !seen.has(p)) {
+        seen.add(p);
+        result.push(p);
+      }
+    }
+  }
+  return result;
+}
+
+/**
+ * Splits a PDF keeping only the specified 1-indexed pages in the given order.
+ */
+export async function splitPdfByPages(
+  pdfBytes: Uint8Array,
+  selectedPages1Indexed: number[]
+): Promise<Uint8Array> {
+  if (selectedPages1Indexed.length === 0) {
+    throw new Error('Selecciona al menos una página para crear el PDF.');
+  }
+  const srcDoc = await PDFDocument.load(pdfBytes.slice(0));
+  const outDoc = await PDFDocument.create();
+  const maxPage = srcDoc.getPageCount();
+  const validIndices = selectedPages1Indexed
+    .filter((p) => p >= 1 && p <= maxPage)
+    .map((p) => p - 1);
+
+  if (validIndices.length === 0) {
+    throw new Error('Ninguna de las páginas seleccionadas es válida.');
+  }
+
+  const copiedPages = await outDoc.copyPages(srcDoc, validIndices);
+  copiedPages.forEach((p) => outDoc.addPage(p));
+  return await outDoc.save();
+}
+
+/**
+ * Renders a PDF page to a JPEG or PNG data URL (high-DPI ready).
+ */
+export async function renderPageToImageDataUrl(
+  pdfBytes: Uint8Array,
+  pageNumber: number,
+  format: 'jpeg' | 'png' = 'jpeg',
+  scale: number = 2,
+  quality: number = 0.92
+): Promise<{ dataUrl: string; widthPt: number; heightPt: number; pixelWidth: number; pixelHeight: number }> {
+  const loadingTask = pdfjsLib.getDocument({ data: pdfBytes.slice(0) });
+  const pdfDoc = await loadingTask.promise;
+  const page = await pdfDoc.getPage(pageNumber);
+  const baseViewport = page.getViewport({ scale: 1 });
+  const viewport = page.getViewport({ scale });
+
+  const canvas = document.createElement('canvas');
+  canvas.width = Math.max(1, Math.floor(viewport.width));
+  canvas.height = Math.max(1, Math.floor(viewport.height));
+  const ctx = canvas.getContext('2d');
+  if (!ctx) throw new Error('No se pudo inicializar el canvas para convertir la página.');
+
+  // Fill white background so JPEG never turns transparency black
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+  // @ts-ignore
+  await page.render({ canvasContext: ctx, viewport }).promise;
+
+  const mime = format === 'png' ? 'image/png' : 'image/jpeg';
+  const dataUrl = format === 'png' ? canvas.toDataURL(mime) : canvas.toDataURL(mime, quality);
+
+  return {
+    dataUrl,
+    widthPt: baseViewport.width,
+    heightPt: baseViewport.height,
+    pixelWidth: canvas.width,
+    pixelHeight: canvas.height,
+  };
+}
+
+export interface ImageToPdfItem {
+  name: string;
+  dataUrl: string;
+  rotation?: number; // 0, 90, 180, 270
+}
+
+export interface ImageToPdfOptions {
+  pageSize: 'fit' | 'letter' | 'a4';
+  orientation: 'auto' | 'portrait' | 'landscape';
+  margin: 'none' | 'small' | 'normal';
+}
+
+async function normalizeImageForPdf(
+  dataUrl: string,
+  rotation: number = 0
+): Promise<{ dataUrl: string; isPng: boolean; width: number; height: number }> {
+  const img = new Image();
+  await new Promise<void>((resolve, reject) => {
+    img.onload = () => resolve();
+    img.onerror = () => reject(new Error('No se pudo leer la imagen.'));
+    img.src = dataUrl;
+  });
+
+  const rot = ((rotation % 360) + 360) % 360;
+  const isSwapped = rot === 90 || rot === 270;
+  const isPng = dataUrl.startsWith('data:image/png');
+  const isJpg = dataUrl.startsWith('data:image/jpeg') || dataUrl.startsWith('data:image/jpg');
+
+  if (rot === 0 && (isPng || isJpg)) {
+    return { dataUrl, isPng, width: img.naturalWidth, height: img.naturalHeight };
+  }
+
+  const canvas = document.createElement('canvas');
+  canvas.width = isSwapped ? img.naturalHeight : img.naturalWidth;
+  canvas.height = isSwapped ? img.naturalWidth : img.naturalHeight;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) throw new Error('No se pudo procesar la imagen.');
+
+  if (!isPng) {
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+  }
+
+  ctx.translate(canvas.width / 2, canvas.height / 2);
+  ctx.rotate((rot * Math.PI) / 180);
+  ctx.drawImage(img, -img.naturalWidth / 2, -img.naturalHeight / 2);
+
+  return {
+    dataUrl: isPng ? canvas.toDataURL('image/png') : canvas.toDataURL('image/jpeg', 0.92),
+    isPng,
+    width: canvas.width,
+    height: canvas.height,
+  };
+}
+
+/**
+ * Converts multiple images (JPG, PNG, WebP) into a single PDF document.
+ */
+export async function imagesToPdf(
+  items: ImageToPdfItem[],
+  options: ImageToPdfOptions
+): Promise<Uint8Array> {
+  if (items.length === 0) {
+    throw new Error('Agrega al menos una imagen para convertir a PDF.');
+  }
+
+  const outDoc = await PDFDocument.create();
+  const marginMap = { none: 0, small: 18, normal: 36 };
+  const margin = marginMap[options.margin];
+
+  for (const item of items) {
+    const normalized = await normalizeImageForPdf(item.dataUrl, item.rotation || 0);
+    const embedded = normalized.isPng
+      ? await outDoc.embedPng(normalized.dataUrl)
+      : await outDoc.embedJpg(normalized.dataUrl);
+
+    const imgW = normalized.width;
+    const imgH = normalized.height;
+    let pageW: number;
+    let pageH: number;
+
+    if (options.pageSize === 'fit') {
+      // Map pixels to points at ~150dpi fallback clamped reasonably, keeping exact aspect ratio
+      const scaleToPt = imgW > 1200 || imgH > 1600 ? 0.5 : 0.75;
+      pageW = imgW * scaleToPt + margin * 2;
+      pageH = imgH * scaleToPt + margin * 2;
+    } else {
+      const baseW = options.pageSize === 'a4' ? 595.28 : 612;
+      const baseH = options.pageSize === 'a4' ? 841.89 : 792;
+      const wantLandscape =
+        options.orientation === 'landscape' ||
+        (options.orientation === 'auto' && imgW > imgH);
+      pageW = wantLandscape ? baseH : baseW;
+      pageH = wantLandscape ? baseW : baseH;
+    }
+
+    const page = outDoc.addPage([pageW, pageH]);
+    const maxW = Math.max(10, pageW - margin * 2);
+    const maxH = Math.max(10, pageH - margin * 2);
+    const fitScale = Math.min(maxW / imgW, maxH / imgH);
+    const drawW = imgW * fitScale;
+    const drawH = imgH * fitScale;
+    const x = (pageW - drawW) / 2;
+    const y = (pageH - drawH) / 2;
+
+    page.drawImage(embedded, { x, y, width: drawW, height: drawH });
+  }
+
+  return await outDoc.save();
+}
+
+/**
+ * Exports selected PDF pages into a real PowerPoint (.pptx) deck via PptxGenJS.
+ * Each page is rendered at high resolution matching its exact orientation & aspect ratio.
+ */
+export async function pdfToPowerPoint(
+  pdfBytes: Uint8Array,
+  selectedPages1Indexed: number[],
+  options: { scale?: number; includeSpeakerNotes?: boolean; title?: string } = {},
+  onProgress?: (current: number, total: number) => void
+): Promise<Blob> {
+  if (selectedPages1Indexed.length === 0) {
+    throw new Error('Selecciona al menos una página para exportar a PowerPoint.');
+  }
+
+  const pptx = new PptxGenJS();
+  pptx.title = options.title || 'Presentación desde PDF';
+  pptx.author = 'Lunaider PDF Editor';
+
+  const firstInfo = await renderPageToImageDataUrl(
+    pdfBytes,
+    selectedPages1Indexed[0],
+    'jpeg',
+    options.scale ?? 1.8,
+    0.9
+  );
+  // Convert PDF points (1/72 in) to inches for exact slide aspect ratio
+  const slideWidthIn = Number((firstInfo.widthPt / 72).toFixed(3));
+  const slideHeightIn = Number((firstInfo.heightPt / 72).toFixed(3));
+
+  pptx.defineLayout({
+    name: 'PDF_EXACT',
+    width: slideWidthIn,
+    height: slideHeightIn,
+  });
+  pptx.layout = 'PDF_EXACT';
+
+  for (let i = 0; i < selectedPages1Indexed.length; i++) {
+    const pageNum = selectedPages1Indexed[i];
+    onProgress?.(i + 1, selectedPages1Indexed.length);
+
+    const rendered =
+      i === 0
+        ? firstInfo
+        : await renderPageToImageDataUrl(pdfBytes, pageNum, 'jpeg', options.scale ?? 1.8, 0.9);
+
+    const slide = pptx.addSlide();
+    slide.background = { color: 'FFFFFF' };
+
+    const imgAspect = rendered.widthPt / rendered.heightPt;
+    const slideAspect = slideWidthIn / slideHeightIn;
+    let w = slideWidthIn;
+    let h = slideHeightIn;
+    let x = 0;
+    let y = 0;
+
+    if (Math.abs(imgAspect - slideAspect) > 0.01) {
+      if (imgAspect > slideAspect) {
+        h = slideWidthIn / imgAspect;
+        y = (slideHeightIn - h) / 2;
+      } else {
+        w = slideHeightIn * imgAspect;
+        x = (slideWidthIn - w) / 2;
+      }
+    }
+
+    slide.addImage({
+      data: rendered.dataUrl,
+      x,
+      y,
+      w,
+      h,
+    });
+
+    if (options.includeSpeakerNotes) {
+      try {
+        const text = await extractPdfText(pdfBytes, [pageNum]);
+        const cleanNotes = text.replace(/^--- PÁGINA \d+ ---\s*/i, '').trim();
+        if (cleanNotes) {
+          slide.addNotes(cleanNotes.slice(0, 4000));
+        }
+      } catch {
+        // Ignore notes extraction failure for image-only pages
+      }
+    }
+  }
+
+  const output = await pptx.write({ outputType: 'blob' });
+  return output as Blob;
+}
+
+/**
+ * Dual-engine form field detector:
+ * 1) Real PDF AcroForm widget annotations (Tx text, Btn checkbox, Ch select)
+ * 2) Smart visual blank-line / underscore / trailing-colon detector for flat PDFs
+ */
+export async function extractPageFormFields(
+  pdfBytes: Uint8Array,
+  pageNumber: number
+): Promise<FormFieldAnnotation[]> {
+  const fields: FormFieldAnnotation[] = [];
+  const loadingTask = pdfjsLib.getDocument({ data: pdfBytes.slice(0) });
+  const pdfDoc = await loadingTask.promise;
+  const page = await pdfDoc.getPage(pageNumber);
+  const viewport = page.getViewport({ scale: 1 });
+  const pageW = viewport.width;
+  const pageH = viewport.height;
+
+  // 1. Real AcroForm Widgets
+  try {
+    const annots = await page.getAnnotations({ intent: 'display' });
+    for (const a of annots as any[]) {
+      if (a.subtype !== 'Widget' || !Array.isArray(a.rect) || a.rect.length < 4) continue;
+      const [rx1, ry1, rx2, ry2] = a.rect;
+      const x = Math.min(rx1, rx2);
+      const yBottom = Math.min(ry1, ry2);
+      const yTop = Math.max(ry1, ry2);
+      const width = Math.max(12, Math.abs(rx2 - rx1));
+      const height = Math.max(12, yTop - yBottom);
+      const topLeftY = pageH - yTop;
+
+      if (a.fieldType === 'Btn' && !a.pushButton) {
+        fields.push({
+          id: `acro-${pageNumber}-${a.id || fields.length}`,
+          name: a.fieldName || undefined,
+          source: 'acroform',
+          type: 'checkbox',
+          x,
+          y: topLeftY,
+          width: Math.min(22, Math.max(12, width)),
+          height: Math.min(22, Math.max(12, height)),
+          value: '',
+          checked: a.fieldValue === 'Yes' || a.fieldValue === 'On' || a.fieldValue === true,
+          label: a.alternativeText || a.fieldName || 'Casilla',
+        });
+      } else if (a.fieldType === 'Ch' && Array.isArray(a.options) && a.options.length > 0) {
+        const opts = a.options
+          .map((o: any) => (typeof o === 'string' ? o : o?.displayValue || o?.exportValue || ''))
+          .filter(Boolean);
+        fields.push({
+          id: `acro-${pageNumber}-${a.id || fields.length}`,
+          name: a.fieldName || undefined,
+          source: 'acroform',
+          type: 'select',
+          x,
+          y: topLeftY,
+          width,
+          height,
+          value: typeof a.fieldValue === 'string' ? a.fieldValue : '',
+          options: opts,
+          fontSize: Math.min(12, Math.max(8, Math.round(height * 0.6))),
+          textColor: '#0f172a',
+          label: a.alternativeText || a.fieldName || 'Selector',
+        });
+      } else if (a.fieldType === 'Tx' || !a.fieldType) {
+        fields.push({
+          id: `acro-${pageNumber}-${a.id || fields.length}`,
+          name: a.fieldName || undefined,
+          source: 'acroform',
+          type: 'text',
+          x,
+          y: topLeftY,
+          width,
+          height,
+          value: typeof a.fieldValue === 'string' ? a.fieldValue : '',
+          fontSize: Math.min(12, Math.max(8, Math.round(height * 0.58))),
+          textColor: '#0f172a',
+          placeholder: a.alternativeText || a.fieldName || 'Escribir...',
+          label: a.alternativeText || a.fieldName || 'Campo de texto',
+        });
+      }
+    }
+  } catch (err) {
+    console.warn('Error leyendo campos AcroForm:', err);
+  }
+
+  // Helper to avoid overlapping an existing AcroForm field
+  const overlapsExisting = (x: number, y: number, w: number, h: number) =>
+    fields.some(
+      (f) =>
+        x < f.x + f.width - 2 &&
+        x + w > f.x + 2 &&
+        y < f.y + f.height - 2 &&
+        y + h > f.y + 2
+    );
+
+  // 2. Smart visual blank detection for flat PDFs (underscores, trailing colons, checkboxes)
+  if (fields.length === 0) {
+    const lines = await extractPageNativeTexts(pdfBytes, pageNumber);
+
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+      const text = line.originalText;
+      const topY = pageH - line.pdfY - line.fontSize * 0.95;
+      const fieldH = Math.max(15, line.fontSize * 1.38);
+
+      // A) Underscore / dotted blanks inside or at end of text (e.g. "Nombre: ___________")
+      const blankRegex = /(_{3,}|\.{5,})/g;
+      let match: RegExpExecArray | null;
+      let foundBlankInLine = false;
+
+      while ((match = blankRegex.exec(text)) !== null) {
+        foundBlankInLine = true;
+        const startRatio = match.index / Math.max(1, text.length);
+        const lenRatio = match[0].length / Math.max(1, text.length);
+        const fx = line.pdfX + line.pdfWidth * startRatio;
+        const fw = Math.max(48, line.pdfWidth * lenRatio);
+        if (!overlapsExisting(fx, topY, fw, fieldH)) {
+          const prefixLabel = text.slice(0, match.index).replace(/[:\s]+$/, '').trim();
+          fields.push({
+            id: `visual-blank-${pageNumber}-${i}-${match.index}`,
+            source: 'visual',
+            type: 'text',
+            x: fx,
+            y: topY,
+            width: Math.min(fw, pageW - fx - 12),
+            height: fieldH,
+            value: '',
+            fontSize: Math.min(12, Math.max(8, line.fontSize)),
+            textColor: '#0f172a',
+            placeholder: prefixLabel ? prefixLabel.slice(0, 24) : 'Escribir...',
+            label: prefixLabel || 'Campo en blanco',
+          });
+        }
+      }
+
+      // B) Checkbox glyphs (☐, □, [ ])
+      if (/[☐□]|\[\s*\]/.test(text)) {
+        const cbMatch = /[☐□]|\[\s*\]/.exec(text);
+        if (cbMatch) {
+          const startRatio = cbMatch.index / Math.max(1, text.length);
+          const fx = line.pdfX + line.pdfWidth * startRatio;
+          const sz = Math.max(12, Math.min(18, line.fontSize * 1.15));
+          if (!overlapsExisting(fx, topY, sz, sz)) {
+            fields.push({
+              id: `visual-cb-${pageNumber}-${i}`,
+              source: 'visual',
+              type: 'checkbox',
+              x: fx,
+              y: topY,
+              width: sz,
+              height: sz,
+              value: '',
+              checked: false,
+              label: text.slice(cbMatch.index + cbMatch[0].length).trim().slice(0, 30) || 'Casilla',
+            });
+          }
+        }
+      }
+
+      // C) Label ending in colon with open space to the right (e.g. "Nombre:", "Fecha:", "Firma:")
+      if (!foundBlankInLine && /:\s*$/.test(text) && text.length <= 45) {
+        const rightEdge = line.pdfX + line.pdfWidth;
+        const remaining = pageW - rightEdge - 36;
+        // Look for the next item on the same Y band so we don't cover adjacent labels
+        let maxEndX = pageW - 36;
+        for (const other of lines) {
+          if (other.id !== line.id && Math.abs(other.pdfY - line.pdfY) <= 5 && other.pdfX > rightEdge + 4) {
+            maxEndX = Math.min(maxEndX, other.pdfX - 8);
+          }
+        }
+        const availWidth = maxEndX - (rightEdge + 6);
+        if (remaining > 55 && availWidth > 55) {
+          const fx = rightEdge + 6;
+          const fw = Math.min(220, availWidth);
+          if (!overlapsExisting(fx, topY, fw, fieldH)) {
+            const label = text.replace(/:\s*$/, '').trim();
+            fields.push({
+              id: `visual-colon-${pageNumber}-${i}`,
+              source: 'visual',
+              type: 'text',
+              x: fx,
+              y: topY,
+              width: fw,
+              height: fieldH,
+              value: '',
+              fontSize: Math.min(12, Math.max(8, line.fontSize)),
+              textColor: '#0f172a',
+              placeholder: `Escribir ${label.toLowerCase()}`,
+              label,
+            });
+          }
+        }
+      }
+    }
+  }
+
+  return fields;
+}
+
+/**
+ * Checks whether a string can be safely encoded by pdf-lib WinAnsi standard fonts.
+ */
+function canUseWinAnsi(text: string): boolean {
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    if (code > 255) return false;
+  }
+  return true;
+}
+
+/**
+ * Renders Unicode text (e.g., Chinese, Japanese, Korean, Arabic, Russian) onto a transparent PNG
+ * so pdf-lib can embed any language cleanly without WinAnsi errors.
+ */
+function renderUnicodeTextToPng(
+  text: string,
+  fontSize: number,
+  color: string,
+  fontFamily?: FontFamilyType,
+  isBold?: boolean,
+  isItalic?: boolean
+): { dataUrl: string; widthPt: number; heightPt: number } {
+  const dpr = 3;
+  const cssFamily =
+    fontFamily === 'TimesRoman'
+      ? '"Times New Roman", Times, serif'
+      : fontFamily === 'Courier'
+      ? '"Courier New", Courier, monospace'
+      : 'Arial, Helvetica, sans-serif';
+  const fontStr = `${isItalic ? 'italic ' : ''}${isBold ? 'bold ' : ''}${fontSize}px ${cssFamily}`;
+
+  const measure = document.createElement('canvas').getContext('2d')!;
+  measure.font = fontStr;
+  const widthPt = Math.max(8, Math.ceil(measure.measureText(text).width) + 4);
+  const heightPt = Math.ceil(fontSize * 1.35);
+
+  const canvas = document.createElement('canvas');
+  canvas.width = widthPt * dpr;
+  canvas.height = heightPt * dpr;
+  const ctx = canvas.getContext('2d')!;
+  ctx.scale(dpr, dpr);
+  ctx.font = fontStr;
+  ctx.fillStyle = color;
+  ctx.textBaseline = 'alphabetic';
+  ctx.fillText(text, 1, fontSize);
+
+  return { dataUrl: canvas.toDataURL('image/png'), widthPt, heightPt };
+}
+
+/**
  * Exports the final edited PDF with pages reordered, rotated,
  * in-place native text edits replaced cleanly with exact coordinates,
- * and all annotations baked without ANY position shift.
+ * filled form fields, optional page numbers, and all annotations baked without ANY position shift.
  */
 export async function exportEditedPdf(
   originalBytes: Uint8Array,
   pages: DocumentPage[],
-  allAnnotations: Record<number, PageAnnotations>
+  allAnnotations: Record<number, PageAnnotations>,
+  pageNumbers?: PageNumberConfig
 ): Promise<Uint8Array> {
-  const srcDoc = await PDFDocument.load(originalBytes);
+  const srcDoc = await PDFDocument.load(originalBytes.slice(0));
   const outDoc = await PDFDocument.create();
 
   const fonts = {
@@ -676,8 +1258,14 @@ export async function exportEditedPdf(
           const maskHeight = capHeight + descenderDepth;
 
           // Calculate exact typographic width of characters so it NEVER bleeds left or right into borders
-          const origTextWidth = textFont.widthOfTextAtSize(nt.originalText.trim() || 'A', nt.fontSize);
-          const curTextWidth = textFont.widthOfTextAtSize(nt.currentText.trim() || 'A', nt.fontSize);
+          const safeOrig = nt.originalText.trim() || 'A';
+          const safeCur = nt.currentText.trim() || 'A';
+          const origTextWidth = canUseWinAnsi(safeOrig)
+            ? textFont.widthOfTextAtSize(safeOrig, nt.fontSize)
+            : Math.max(12, safeOrig.length * nt.fontSize * 0.65);
+          const curTextWidth = canUseWinAnsi(safeCur)
+            ? textFont.widthOfTextAtSize(safeCur, nt.fontSize)
+            : Math.max(12, safeCur.length * nt.fontSize * 0.65);
           const maskWidth = Math.max(origTextWidth, curTextWidth);
           const maskX = nt.pdfX;
 
@@ -691,19 +1279,41 @@ export async function exportEditedPdf(
 
           // Write updated text at exact same PDF baseline:
           if (!nt.isDeleted && nt.currentText.trim()) {
-            copiedPage.drawText(nt.currentText, {
-              x: nt.pdfX,
-              y: nt.pdfY,
-              size: nt.fontSize,
-              font: textFont,
-              color: rgb(fontRgb.r, fontRgb.g, fontRgb.b),
-            });
+            const isWinAnsiSafe = canUseWinAnsi(nt.currentText);
+            let drawnTextWidth = curTextWidth;
+
+            if (isWinAnsiSafe) {
+              copiedPage.drawText(nt.currentText, {
+                x: nt.pdfX,
+                y: nt.pdfY,
+                size: nt.fontSize,
+                font: textFont,
+                color: rgb(fontRgb.r, fontRgb.g, fontRgb.b),
+              });
+              drawnTextWidth = textFont.widthOfTextAtSize(nt.currentText, nt.fontSize);
+            } else {
+              const rendered = renderUnicodeTextToPng(
+                nt.currentText,
+                nt.fontSize,
+                nt.color || '#000000',
+                nt.fontFamily,
+                nt.isBold,
+                nt.isItalic
+              );
+              const png = await outDoc.embedPng(rendered.dataUrl);
+              copiedPage.drawImage(png, {
+                x: nt.pdfX,
+                y: Math.max(0, nt.pdfY - nt.fontSize * 0.3),
+                width: rendered.widthPt,
+                height: rendered.heightPt,
+              });
+              drawnTextWidth = rendered.widthPt;
+            }
 
             if (nt.isUnderline) {
-              const textWidth = textFont.widthOfTextAtSize(nt.currentText, nt.fontSize);
               copiedPage.drawLine({
                 start: { x: nt.pdfX, y: nt.pdfY - 1.5 },
-                end: { x: nt.pdfX + textWidth, y: nt.pdfY - 1.5 },
+                end: { x: nt.pdfX + drawnTextWidth, y: nt.pdfY - 1.5 },
                 thickness: Math.max(0.75, nt.fontSize * 0.06),
                 color: rgb(fontRgb.r, fontRgb.g, fontRgb.b),
               });
@@ -742,14 +1352,19 @@ export async function exportEditedPdf(
       }
     }
 
-    // 3. Image Overlays (img.x, img.y are in points from top-left)
+    // 3. Image Overlays & PNG Stamps (img.x, img.y are in points from top-left)
     for (const img of ann.images) {
       try {
         let embeddedImg;
         if (img.dataUrl.startsWith('data:image/png')) {
           embeddedImg = await outDoc.embedPng(img.dataUrl);
-        } else {
+        } else if (img.dataUrl.startsWith('data:image/jpeg') || img.dataUrl.startsWith('data:image/jpg')) {
           embeddedImg = await outDoc.embedJpg(img.dataUrl);
+        } else {
+          const normalized = await normalizeImageForPdf(img.dataUrl, 0);
+          embeddedImg = normalized.isPng
+            ? await outDoc.embedPng(normalized.dataUrl)
+            : await outDoc.embedJpg(normalized.dataUrl);
         }
         const pdfY = pHeight - img.y - img.height;
         copiedPage.drawImage(embeddedImg, {
@@ -766,9 +1381,18 @@ export async function exportEditedPdf(
     // 4. Signatures (sig.x, sig.y are in points from top-left)
     for (const sig of ann.signatures) {
       try {
-        const sigPng = await outDoc.embedPng(sig.dataUrl);
+        const sigImg = sig.dataUrl.startsWith('data:image/png')
+          ? await outDoc.embedPng(sig.dataUrl)
+          : sig.dataUrl.startsWith('data:image/jpeg') || sig.dataUrl.startsWith('data:image/jpg')
+          ? await outDoc.embedJpg(sig.dataUrl)
+          : await (async () => {
+              const normalized = await normalizeImageForPdf(sig.dataUrl, 0);
+              return normalized.isPng
+                ? outDoc.embedPng(normalized.dataUrl)
+                : outDoc.embedJpg(normalized.dataUrl);
+            })();
         const pdfY = pHeight - sig.y - sig.height;
-        copiedPage.drawImage(sigPng, {
+        copiedPage.drawImage(sigImg, {
           x: sig.x,
           y: Math.max(0, pdfY),
           width: sig.width,
@@ -825,7 +1449,9 @@ export async function exportEditedPdf(
 
       if (txt.bgColor && txt.bgColor !== 'transparent' && txt.bgColor !== 'none') {
         const bgRgb = hexToRgb(txt.bgColor);
-        const textWidth = fontToUse.widthOfTextAtSize(txt.text, txt.fontSize);
+        const textWidth = canUseWinAnsi(txt.text)
+          ? fontToUse.widthOfTextAtSize(txt.text, txt.fontSize)
+          : Math.max(12, txt.text.length * txt.fontSize * 0.65);
         copiedPage.drawRectangle({
           x: pdfX - 2,
           y: Math.max(0, pdfY - 2),
@@ -835,16 +1461,36 @@ export async function exportEditedPdf(
         });
       }
 
-      copiedPage.drawText(txt.text, {
-        x: pdfX,
-        y: Math.max(0, pdfY),
-        size: txt.fontSize,
-        font: fontToUse,
-        color: rgb(textColor.r, textColor.g, textColor.b),
-      });
+      if (canUseWinAnsi(txt.text)) {
+        copiedPage.drawText(txt.text, {
+          x: pdfX,
+          y: Math.max(0, pdfY),
+          size: txt.fontSize,
+          font: fontToUse,
+          color: rgb(textColor.r, textColor.g, textColor.b),
+        });
+      } else {
+        const rendered = renderUnicodeTextToPng(
+          txt.text,
+          txt.fontSize,
+          txt.fontColor || '#000000',
+          txt.fontFamily,
+          txt.isBold,
+          txt.isItalic
+        );
+        const png = await outDoc.embedPng(rendered.dataUrl);
+        copiedPage.drawImage(png, {
+          x: pdfX,
+          y: Math.max(0, pdfY - txt.fontSize * 0.35),
+          width: rendered.widthPt,
+          height: rendered.heightPt,
+        });
+      }
 
       if (txt.isUnderline) {
-        const textWidth = fontToUse.widthOfTextAtSize(txt.text, txt.fontSize);
+        const textWidth = canUseWinAnsi(txt.text)
+          ? fontToUse.widthOfTextAtSize(txt.text, txt.fontSize)
+          : txt.text.length * txt.fontSize * 0.55;
         copiedPage.drawLine({
           start: { x: pdfX, y: pdfY - 1.5 },
           end: { x: pdfX + textWidth, y: pdfY - 1.5 },
@@ -854,8 +1500,297 @@ export async function exportEditedPdf(
       }
     }
 
+    // 7. Form Fields (AcroForm, visually detected, or manual fillable fields)
+    if (ann.formFields && ann.formFields.length > 0) {
+      for (const ff of ann.formFields) {
+        const pdfY = pHeight - ff.y - ff.height;
+        const textColor = hexToRgb(ff.textColor || '#0f172a');
+
+        if (ff.type === 'checkbox') {
+          if (ff.checked) {
+            const pad = Math.max(2, ff.width * 0.18);
+            copiedPage.drawLine({
+              start: { x: ff.x + pad, y: pdfY + ff.height * 0.48 },
+              end: { x: ff.x + ff.width * 0.42, y: pdfY + pad },
+              thickness: Math.max(1.2, ff.width * 0.12),
+              color: rgb(textColor.r, textColor.g, textColor.b),
+            });
+            copiedPage.drawLine({
+              start: { x: ff.x + ff.width * 0.42, y: pdfY + pad },
+              end: { x: ff.x + ff.width - pad, y: pdfY + ff.height - pad },
+              thickness: Math.max(1.2, ff.width * 0.12),
+              color: rgb(textColor.r, textColor.g, textColor.b),
+            });
+          }
+        } else if (ff.value && ff.value.trim()) {
+          const fSize = ff.fontSize || Math.min(11, Math.max(8, ff.height * 0.6));
+          const baselineY = pdfY + (ff.height - fSize) / 2 + fSize * 0.12;
+          const textX = ff.x + 2;
+
+          if (canUseWinAnsi(ff.value)) {
+            copiedPage.drawText(ff.value, {
+              x: textX,
+              y: Math.max(0, baselineY),
+              size: fSize,
+              font: fonts.helvetica,
+              color: rgb(textColor.r, textColor.g, textColor.b),
+            });
+          } else {
+            const rendered = renderUnicodeTextToPng(
+              ff.value,
+              fSize,
+              ff.textColor || '#0f172a'
+            );
+            const png = await outDoc.embedPng(rendered.dataUrl);
+            copiedPage.drawImage(png, {
+              x: textX,
+              y: Math.max(0, baselineY - fSize * 0.3),
+              width: rendered.widthPt,
+              height: rendered.heightPt,
+            });
+          }
+        }
+      }
+    }
+
+    // 8. Page Numbers
+    if (pageNumbers && pageNumbers.enabled) {
+      const shouldSkip = pageNumbers.skipFirstPage && i === 0;
+      if (!shouldSkip) {
+        const label = formatPageNumberText(i, pages.length, pageNumbers);
+        const fSize = Math.max(6, pageNumbers.fontSize || 10);
+        const margin = Math.max(8, pageNumbers.margin ?? 24);
+        const pnColor = hexToRgb(pageNumbers.color || '#334155');
+        const labelWidth = canUseWinAnsi(label)
+          ? fonts.helvetica.widthOfTextAtSize(label, fSize)
+          : label.length * fSize * 0.55;
+
+        let x = margin;
+        if (pageNumbers.position.endsWith('center')) {
+          x = (pWidth - labelWidth) / 2;
+        } else if (pageNumbers.position.endsWith('right')) {
+          x = Math.max(margin, pWidth - margin - labelWidth);
+        }
+
+        const y = pageNumbers.position.startsWith('top')
+          ? pHeight - margin - fSize
+          : margin;
+
+        copiedPage.drawText(label, {
+          x,
+          y: Math.max(4, y),
+          size: fSize,
+          font: fonts.helvetica,
+          color: rgb(pnColor.r, pnColor.g, pnColor.b),
+        });
+      }
+    }
+
     outDoc.addPage(copiedPage);
   }
 
   return await outDoc.save();
 }
+
+/**
+ * Applies a customizable text watermark (diagonal, center, top, bottom, or tiled)
+ * across selected 1-indexed pages of a PDF.
+ */
+export async function applyWatermarkToPdf(
+  pdfBytes: Uint8Array,
+  selectedPages1Indexed: number[],
+  config: WatermarkConfig
+): Promise<Uint8Array> {
+  const text = config.text.trim();
+  if (!text) {
+    throw new Error('Escribe el texto de la marca de agua.');
+  }
+  const pdfDoc = await PDFDocument.load(pdfBytes.slice(0));
+  const font = await pdfDoc.embedFont(StandardFonts.HelveticaBold);
+  const wmColor = hexToRgb(config.color || '#0a8f45');
+  const opacity = Math.max(0.05, Math.min(1, config.opacity));
+  const fontSize = Math.max(10, Math.min(120, config.fontSize || 48));
+  const pageSet = new Set(selectedPages1Indexed);
+  const total = pdfDoc.getPageCount();
+  const isWinAnsi = canUseWinAnsi(text);
+  const unicodeStamp = isWinAnsi
+    ? null
+    : renderUnicodeTextToPng(text, fontSize, config.color || '#0a8f45', 'Helvetica', true, false);
+  const unicodeImg = unicodeStamp ? await pdfDoc.embedPng(unicodeStamp.dataUrl) : null;
+
+  for (let i = 0; i < total; i++) {
+    if (pageSet.size > 0 && !pageSet.has(i + 1)) continue;
+    const page = pdfDoc.getPage(i);
+    const { width, height } = page.getSize();
+    const textWidth = isWinAnsi
+      ? font.widthOfTextAtSize(text, fontSize)
+      : unicodeStamp!.widthPt;
+
+    const drawAt = (x: number, y: number, angleDeg: number) => {
+      if (isWinAnsi) {
+        page.drawText(text, {
+          x,
+          y,
+          size: fontSize,
+          font,
+          color: rgb(wmColor.r, wmColor.g, wmColor.b),
+          opacity,
+          rotate: degrees(angleDeg),
+        });
+      } else if (unicodeImg && unicodeStamp) {
+        page.drawImage(unicodeImg, {
+          x,
+          y,
+          width: unicodeStamp.widthPt,
+          height: unicodeStamp.heightPt,
+          opacity,
+          rotate: degrees(angleDeg),
+        });
+      }
+    };
+
+    if (config.position === 'tile') {
+      const stepX = Math.max(140, textWidth + 90);
+      const stepY = Math.max(120, fontSize * 3.2);
+      for (let y = 40; y < height; y += stepY) {
+        for (let x = -40; x < width; x += stepX) {
+          drawAt(x, y, config.angle ?? 35);
+        }
+      }
+    } else if (config.position === 'top') {
+      drawAt((width - textWidth) / 2, height - fontSize - 32, 0);
+    } else if (config.position === 'bottom') {
+      drawAt((width - textWidth) / 2, 28, 0);
+    } else if (config.position === 'center') {
+      drawAt((width - textWidth) / 2, (height - fontSize) / 2, 0);
+    } else {
+      // Diagonal centered
+      const angleRad = ((config.angle ?? 45) * Math.PI) / 180;
+      const dx = (textWidth / 2) * Math.cos(angleRad);
+      const dy = (textWidth / 2) * Math.sin(angleRad);
+      drawAt(width / 2 - dx, height / 2 - dy, config.angle ?? 45);
+    }
+  }
+
+  return await pdfDoc.save();
+}
+
+/**
+ * Compresses a PDF client-side by rasterizing pages at a chosen DPI & JPEG quality.
+ * Ideal for shrinking large scanned or image-heavy PDFs.
+ */
+export async function compressPdf(
+  pdfBytes: Uint8Array,
+  options: { scale: number; quality: number },
+  onProgress?: (current: number, total: number) => void
+): Promise<{ bytes: Uint8Array; originalSize: number; compressedSize: number }> {
+  const originalSize = pdfBytes.byteLength;
+  const loaded = await loadPdfDocument(pdfBytes.slice(0), 'compress.pdf');
+  const outDoc = await PDFDocument.create();
+
+  for (let i = 0; i < loaded.pageCount; i++) {
+    const pageNum = i + 1;
+    onProgress?.(pageNum, loaded.pageCount);
+    const rendered = await renderPageToImageDataUrl(
+      pdfBytes,
+      pageNum,
+      'jpeg',
+      options.scale,
+      options.quality
+    );
+    const jpgImg = await outDoc.embedJpg(rendered.dataUrl);
+    const page = outDoc.addPage([rendered.widthPt, rendered.heightPt]);
+    page.drawImage(jpgImg, {
+      x: 0,
+      y: 0,
+      width: rendered.widthPt,
+      height: rendered.heightPt,
+    });
+  }
+
+  const outBytes = await outDoc.save({ useObjectStreams: true });
+  return {
+    bytes: outBytes,
+    originalSize,
+    compressedSize: outBytes.byteLength,
+  };
+}
+
+/**
+ * Reorders, duplicates, removes, and rotates pages according to the provided plan.
+ */
+export async function organizePdfPages(
+  pdfBytes: Uint8Array,
+  plan: { pageNumber: number; rotation: number }[]
+): Promise<Uint8Array> {
+  if (plan.length === 0) {
+    throw new Error('Debe quedar al menos una página en el documento.');
+  }
+  const srcDoc = await PDFDocument.load(pdfBytes.slice(0));
+  const outDoc = await PDFDocument.create();
+  const maxPage = srcDoc.getPageCount();
+
+  for (const item of plan) {
+    if (item.pageNumber < 1 || item.pageNumber > maxPage) continue;
+    const [copied] = await outDoc.copyPages(srcDoc, [item.pageNumber - 1]);
+    if (item.rotation) {
+      const baseAngle = copied.getRotation().angle;
+      copied.setRotation(degrees(((baseAngle + item.rotation) % 360 + 360) % 360));
+    }
+    outDoc.addPage(copied);
+  }
+
+  return await outDoc.save();
+}
+
+/**
+ * Reads document metadata and structural properties from a PDF.
+ */
+export async function readPdfMetadata(pdfBytes: Uint8Array): Promise<PdfMetadataInfo> {
+  const doc = await PDFDocument.load(pdfBytes.slice(0), { ignoreEncryption: true });
+  const pageCount = doc.getPageCount();
+  let firstPageSize = '—';
+  if (pageCount > 0) {
+    const { width, height } = doc.getPage(0).getSize();
+    const wMm = Math.round((width / 72) * 25.4);
+    const hMm = Math.round((height / 72) * 25.4);
+    firstPageSize = `${Math.round(width)}×${Math.round(height)} pt (${wMm}×${hMm} mm)`;
+  }
+
+  return {
+    title: doc.getTitle() || '',
+    author: doc.getAuthor() || '',
+    subject: doc.getSubject() || '',
+    keywords: doc.getKeywords() || '',
+    creator: doc.getCreator() || '',
+    producer: doc.getProducer() || '',
+    pageCount,
+    sizeBytes: pdfBytes.byteLength,
+    firstPageSize,
+  };
+}
+
+/**
+ * Updates or scrubs PDF document metadata properties.
+ */
+export async function updatePdfMetadata(
+  pdfBytes: Uint8Array,
+  meta: Pick<PdfMetadataInfo, 'title' | 'author' | 'subject' | 'keywords' | 'creator' | 'producer'>
+): Promise<Uint8Array> {
+  const doc = await PDFDocument.load(pdfBytes.slice(0));
+  doc.setTitle(meta.title || '');
+  doc.setAuthor(meta.author || '');
+  doc.setSubject(meta.subject || '');
+  doc.setKeywords(
+    meta.keywords
+      ? meta.keywords
+          .split(/[,;]+/)
+          .map((k) => k.trim())
+          .filter(Boolean)
+      : []
+  );
+  doc.setCreator(meta.creator || '');
+  doc.setProducer(meta.producer || '');
+  return await doc.save();
+}
+

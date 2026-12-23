@@ -7,9 +7,45 @@ export type ToolMode =
   | 'stamp'
   | 'redaction'
   | 'image'
-  | 'edit_native_text';
+  | 'edit_native_text'
+  | 'form_fill';
 
-export type AppView = 'editor' | 'merge';
+export type AppView = 'editor' | 'merge' | 'tools';
+
+export type ToolsTab =
+  | 'split'
+  | 'pdf_to_ppt'
+  | 'pdf_to_jpg'
+  | 'jpg_to_pdf'
+  | 'translate'
+  | 'watermark'
+  | 'compress'
+  | 'organize'
+  | 'extract_text'
+  | 'metadata';
+
+export type WatermarkPosition = 'diagonal' | 'center' | 'top' | 'bottom' | 'tile';
+
+export interface WatermarkConfig {
+  text: string;
+  opacity: number; // 0.05 to 1.0
+  fontSize: number; // pt
+  color: string;
+  angle: number; // degrees
+  position: WatermarkPosition;
+}
+
+export interface PdfMetadataInfo {
+  title: string;
+  author: string;
+  subject: string;
+  keywords: string;
+  creator: string;
+  producer: string;
+  pageCount: number;
+  sizeBytes: number;
+  firstPageSize: string;
+}
 
 export interface Point {
   x: number; // in PDF points (1/72 inch) from top-left
@@ -93,6 +129,7 @@ export interface EditablePdfText {
   pdfWidth: number; // in PDF points
   pdfHeight: number; // in PDF points
   fontSize: number; // in PDF points
+  originalFontSize?: number; // original extracted font size for reset
   fontName?: string;
   fontFamily?: FontFamilyType;
   isBold?: boolean;
@@ -105,6 +142,47 @@ export interface EditablePdfText {
   isDeleted?: boolean;
 }
 
+export type FormFieldType = 'text' | 'checkbox' | 'select';
+
+export interface FormFieldAnnotation {
+  id: string;
+  name?: string; // real AcroForm field name if available
+  source: 'acroform' | 'visual' | 'manual';
+  type: FormFieldType;
+  x: number; // PDF points from top-left
+  y: number; // PDF points from top-left
+  width: number; // PDF points
+  height: number; // PDF points
+  value: string;
+  checked?: boolean;
+  options?: string[];
+  fontSize?: number;
+  textColor?: string;
+  placeholder?: string;
+  label?: string;
+}
+
+export type PageNumberPosition =
+  | 'top-left'
+  | 'top-center'
+  | 'top-right'
+  | 'bottom-left'
+  | 'bottom-center'
+  | 'bottom-right';
+
+export type PageNumberFormat = 'number' | 'x_of_y' | 'page_x' | 'page_x_of_y' | 'dash_x';
+
+export interface PageNumberConfig {
+  enabled: boolean;
+  position: PageNumberPosition;
+  format: PageNumberFormat;
+  startNumber: number;
+  skipFirstPage: boolean;
+  fontSize: number;
+  color: string;
+  margin: number; // PDF points from edge
+}
+
 export interface PageAnnotations {
   texts: TextAnnotation[];
   drawings: DrawingPath[];
@@ -113,6 +191,7 @@ export interface PageAnnotations {
   redactions: RedactionAnnotation[];
   images: ImageAnnotation[];
   nativeTexts?: EditablePdfText[]; // In-situ editable PDF text lines
+  formFields?: FormFieldAnnotation[]; // Detected or manually added fillable fields
 }
 
 export interface DocumentPage {

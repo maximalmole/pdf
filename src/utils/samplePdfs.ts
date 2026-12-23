@@ -255,9 +255,9 @@ export async function createSampleInvoicePdf(): Promise<Uint8Array> {
   // Issuer & Client boxes
   let y = height - 125;
   page.drawText('EMISOR:', { x: 45, y, size: 9, font: fontBold, color: rgb(0.2, 0.2, 0.2) });
-  page.drawText('DocuMorph Studio Tech S.L.', { x: 45, y: y - 14, size: 10, font: fontRegular, color: rgb(0.3, 0.3, 0.3) });
+  page.drawText('Lunaider PDF Studio S.L.', { x: 45, y: y - 14, size: 10, font: fontRegular, color: rgb(0.3, 0.3, 0.3) });
   page.drawText('Paseo de la Castellana 120, Madrid', { x: 45, y: y - 28, size: 9, font: fontRegular, color: rgb(0.4, 0.4, 0.4) });
-  page.drawText('NIF: B-77889900 · contacto@documorph.io', { x: 45, y: y - 42, size: 9, font: fontRegular, color: rgb(0.4, 0.4, 0.4) });
+  page.drawText('NIF: B-77889900 · contacto@lunaiderpdf.com', { x: 45, y: y - 42, size: 9, font: fontRegular, color: rgb(0.4, 0.4, 0.4) });
 
   page.drawText('CLIENTE:', { x: 340, y, size: 9, font: fontBold, color: rgb(0.2, 0.2, 0.2) });
   page.drawText('ACME Corporation Europe', { x: 340, y: y - 14, size: 10, font: fontRegular, color: rgb(0.3, 0.3, 0.3) });

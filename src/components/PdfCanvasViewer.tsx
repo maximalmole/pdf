@@ -28,8 +28,14 @@ import type {
   ImageAnnotation,
   EditablePdfText,
   FontFamilyType,
+  PageNumberConfig,
+  FormFieldAnnotation,
 } from '../types/pdf';
-import { renderPageToCanvas, extractPageNativeTexts } from '../utils/pdfEngine';
+import {
+  renderPageToCanvas,
+  extractPageNativeTexts,
+  formatPageNumberText,
+} from '../utils/pdfEngine';
 
 interface PdfCanvasViewerProps {
   pdfBytes: Uint8Array | null;
@@ -51,6 +57,9 @@ interface PdfCanvasViewerProps {
   textBgColor: string;
   annotations: PageAnnotations;
   onUpdateAnnotations: (newAnnotations: PageAnnotations) => void;
+  pageNumbers?: PageNumberConfig;
+  pageIndex0?: number;
+  onAddManualFormField?: (ptX: number, ptY: number) => void;
 }
 
 export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
@@ -73,6 +82,9 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
   textBgColor,
   annotations,
   onUpdateAnnotations,
+  pageNumbers,
+  pageIndex0 = 0,
+  onAddManualFormField,
 }) => {
   const containerRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -268,6 +280,12 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
     if (activeTool === 'redaction') {
       setRedactionStart({ ptX, ptY });
       setRedactionPreview({ ptX, ptY, ptW: 0, ptH: 0 });
+      return;
+    }
+
+    // Form fill tool: clicking empty space adds a manual fillable field
+    if (activeTool === 'form_fill' && onAddManualFormField) {
+      onAddManualFormField(ptX, ptY);
       return;
     }
   };
@@ -480,6 +498,22 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
     });
   };
 
+  const updateFormField = (id: string, updates: Partial<FormFieldAnnotation>) => {
+    onUpdateAnnotations({
+      ...annotations,
+      formFields: (annotations.formFields || []).map((f) =>
+        f.id === id ? { ...f, ...updates } : f
+      ),
+    });
+  };
+
+  const deleteFormField = (id: string) => {
+    onUpdateAnnotations({
+      ...annotations,
+      formFields: (annotations.formFields || []).filter((f) => f.id !== id),
+    });
+  };
+
   const handleResizeElement = (
     e: React.MouseEvent,
     id: string,
@@ -532,7 +566,7 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
   const nativeTexts = annotations.nativeTexts || [];
 
   return (
-    <div className="flex-1 flex flex-col h-full bg-[#0a0e17] overflow-hidden select-none">
+    <div className="flex-1 flex flex-col h-full matrix-grid-bg overflow-hidden select-none">
       {/* Viewport Floating Controls Bar */}
       <div className="h-10 bg-slate-900/90 border-b border-slate-800 px-4 flex items-center justify-between text-xs text-slate-300 z-10 shrink-0">
         {/* Pagination */}
@@ -564,6 +598,10 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
             <span className="flex items-center gap-1.5 text-emerald-400 font-semibold bg-emerald-950/40 border border-emerald-800/60 px-2.5 py-0.5 rounded-full">
               <Sparkles className="w-3 h-3 text-emerald-300" />
               <span>Haz clic en cualquier texto del PDF para editarlo con posición 100% exacta</span>
+            </span>
+          ) : activeTool === 'form_fill' ? (
+            <span className="flex items-center gap-1.5 text-cyan-300 font-semibold bg-cyan-950/40 border border-cyan-800/60 px-2.5 py-0.5 rounded-full">
+              <span>Haz clic en un campo para escribir o en un espacio vacío para crear uno nuevo</span>
             </span>
           ) : (
             <>
@@ -797,7 +835,7 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
                   >
                     {/* Floating formatting bar directly on top of the text being edited */}
                     <div
-                      className="absolute -top-9 left-0 bg-[#0f172a] border border-slate-700 shadow-2xl rounded-md px-1.5 py-1 flex items-center gap-1.5 text-slate-200 z-50 whitespace-nowrap"
+                      className="absolute -top-9 left-0 bg-[#06140c] border border-emerald-500/35 shadow-2xl rounded-md px-1.5 py-1 flex items-center gap-1.5 text-slate-200 z-50 whitespace-nowrap"
                       onMouseDown={(e) => e.stopPropagation()}
                     >
                       {/* Font Family selector */}
@@ -1237,7 +1275,7 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
                   {/* Floating formatting bar directly above the added text */}
                   {isSelected && (
                     <div
-                      className="absolute -top-9 left-0 bg-[#0f172a] border border-slate-700 shadow-2xl rounded-md px-1.5 py-1 flex items-center gap-1 text-slate-200 z-50 whitespace-nowrap"
+                      className="absolute -top-9 left-0 bg-[#06140c] border border-emerald-500/35 shadow-2xl rounded-md px-1.5 py-1 flex items-center gap-1 text-slate-200 z-50 whitespace-nowrap"
                       onMouseDown={(e) => e.stopPropagation()}
                     >
                       {/* Font Family selector */}
@@ -1385,6 +1423,116 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
                 </div>
               );
             })}
+
+            {/* Interactive Form Fields (AcroForm, visually detected, or manual) */}
+            {(annotations.formFields || []).map((ff) => {
+              const showBox = activeTool === 'form_fill';
+              const fSizePx = Math.max(8, (ff.fontSize || Math.min(11, Math.max(8, ff.height * 0.6))) * scale);
+              return (
+                <div
+                  key={ff.id}
+                  onMouseDown={(e) => e.stopPropagation()}
+                  className={`absolute group flex items-center z-25 ${
+                    showBox
+                      ? 'ring-1 ring-cyan-500/70 bg-cyan-400/10 hover:bg-cyan-400/15 rounded-xs'
+                      : ''
+                  }`}
+                  style={{
+                    left: `${ff.x * scale}px`,
+                    top: `${ff.y * scale}px`,
+                    width: `${ff.width * scale}px`,
+                    height: `${ff.height * scale}px`,
+                  }}
+                  title={ff.label || 'Campo de formulario'}
+                >
+                  {ff.type === 'checkbox' ? (
+                    <input
+                      type="checkbox"
+                      checked={!!ff.checked}
+                      onChange={(e) => updateFormField(ff.id, { checked: e.target.checked })}
+                      className="w-full h-full cursor-pointer accent-slate-900"
+                    />
+                  ) : ff.type === 'select' && ff.options && ff.options.length > 0 ? (
+                    <select
+                      value={ff.value}
+                      onChange={(e) => updateFormField(ff.id, { value: e.target.value })}
+                      className="w-full h-full bg-transparent outline-none px-1 cursor-pointer"
+                      style={{
+                        fontSize: `${fSizePx}px`,
+                        color: ff.textColor || '#0f172a',
+                      }}
+                    >
+                      <option value="">Seleccionar...</option>
+                      {ff.options.map((opt) => (
+                        <option key={opt} value={opt}>
+                          {opt}
+                        </option>
+                      ))}
+                    </select>
+                  ) : (
+                    <input
+                      type="text"
+                      value={ff.value}
+                      placeholder={showBox ? ff.placeholder || 'Escribir...' : ''}
+                      onChange={(e) => updateFormField(ff.id, { value: e.target.value })}
+                      className="w-full h-full bg-transparent outline-none px-1 leading-none placeholder:text-cyan-700/60"
+                      style={{
+                        fontSize: `${fSizePx}px`,
+                        color: ff.textColor || '#0f172a',
+                        fontFamily: 'Arial, Helvetica, sans-serif',
+                      }}
+                    />
+                  )}
+                  {showBox && (
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        deleteFormField(ff.id);
+                      }}
+                      className="absolute -top-2.5 -right-2.5 w-4 h-4 bg-rose-600 text-white rounded-full flex items-center justify-center opacity-0 group-hover:opacity-100 shadow transition-opacity"
+                      title="Eliminar campo"
+                    >
+                      <X className="w-2.5 h-2.5" />
+                    </button>
+                  )}
+                </div>
+              );
+            })}
+
+            {/* Live Page Number Preview */}
+            {pageNumbers &&
+              pageNumbers.enabled &&
+              !(pageNumbers.skipFirstPage && pageIndex0 === 0) && (() => {
+                const label = formatPageNumberText(pageIndex0, totalPageCount, pageNumbers);
+                const mPx = Math.max(8, pageNumbers.margin ?? 24) * scale;
+                const posStyle: React.CSSProperties = {
+                  fontSize: `${Math.max(6, pageNumbers.fontSize || 10) * scale}px`,
+                  color: pageNumbers.color || '#334155',
+                  lineHeight: 1,
+                };
+                if (pageNumbers.position.startsWith('top')) {
+                  posStyle.top = `${mPx}px`;
+                } else {
+                  posStyle.bottom = `${mPx}px`;
+                }
+                if (pageNumbers.position.endsWith('left')) {
+                  posStyle.left = `${mPx}px`;
+                } else if (pageNumbers.position.endsWith('right')) {
+                  posStyle.right = `${mPx}px`;
+                } else {
+                  posStyle.left = '50%';
+                  posStyle.transform = 'translateX(-50%)';
+                }
+                return (
+                  <div
+                    className="absolute pointer-events-none whitespace-nowrap font-sans z-15 select-none"
+                    style={posStyle}
+                  >
+                    {label}
+                  </div>
+                );
+              })()}
           </div>
         </div>
       </div>

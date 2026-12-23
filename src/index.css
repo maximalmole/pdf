@@ -1,8 +1,44 @@
 @import "tailwindcss";
 
+@theme {
+  /* Matrix Digital Green accent ramp (replaces indigo throughout UI) */
+  --color-indigo-50: #ecfdf5;
+  --color-indigo-100: #d1fae5;
+  --color-indigo-200: #86efac;
+  --color-indigo-300: #4ade80;
+  --color-indigo-400: #00ff66;
+  --color-indigo-500: #10b981;
+  --color-indigo-600: #0a8f45;
+  --color-indigo-700: #066e35;
+  --color-indigo-800: #064e27;
+  --color-indigo-900: #043219;
+  --color-indigo-950: #021d0e;
+
+  /* Matrix Terminal obsidian slate ramp */
+  --color-slate-100: #e6ffef;
+  --color-slate-200: #c2f5d5;
+  --color-slate-300: #8ed1a8;
+  --color-slate-400: #5ea379;
+  --color-slate-500: #3c7553;
+  --color-slate-600: #225437;
+  --color-slate-700: #153c25;
+  --color-slate-800: #0d2919;
+  --color-slate-900: #06140c;
+  --color-slate-950: #030a06;
+
+  /* Cyan ramp nudged to crisp digital emerald-teal */
+  --color-cyan-300: #5eead4;
+  --color-cyan-400: #00f59b;
+  --color-cyan-500: #00d484;
+  --color-cyan-600: #048a59;
+  --color-cyan-950: #021f14;
+}
+
 @layer base {
   body {
     font-family: 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
+    background-color: #030804;
+    color: #e6ffef;
   }
 
   code, kbd, samp, pre {
@@ -10,21 +46,38 @@
   }
 }
 
-/* Custom scrollbars for document panels */
+.matrix-grid-bg {
+  background-color: #030804;
+  background-image:
+    radial-gradient(circle at 50% 0%, rgba(0, 255, 102, 0.08) 0%, transparent 55%),
+    linear-gradient(to right, rgba(0, 255, 102, 0.045) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(0, 255, 102, 0.045) 1px, transparent 1px);
+  background-size: 100% 100%, 28px 28px, 28px 28px;
+}
+
+.matrix-glow {
+  box-shadow: 0 0 18px rgba(0, 255, 102, 0.22), inset 0 0 1px rgba(0, 255, 102, 0.4);
+}
+
+.matrix-text-glow {
+  text-shadow: 0 0 12px rgba(0, 255, 102, 0.45);
+}
+
+/* Custom Matrix green scrollbars */
 ::-webkit-scrollbar {
   width: 6px;
   height: 6px;
 }
 
 ::-webkit-scrollbar-track {
-  background: rgba(15, 23, 42, 0.6);
+  background: rgba(3, 10, 6, 0.9);
 }
 
 ::-webkit-scrollbar-thumb {
-  background: rgba(148, 163, 184, 0.25);
+  background: rgba(0, 255, 102, 0.24);
   border-radius: 9999px;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: rgba(148, 163, 184, 0.45);
+  background: rgba(0, 255, 102, 0.48);
 }

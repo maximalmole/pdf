@@ -359,7 +359,7 @@ export const MergePdfsView: React.FC<MergePdfsViewProps> = ({
       onDragOver={handleDropZoneDragOver}
       onDragLeave={handleDropZoneDragLeave}
       onDrop={handleDropZoneDrop}
-      className="flex-1 flex flex-col h-full bg-[#0a0e17] overflow-y-auto p-6 md:p-10 relative"
+      className="flex-1 flex flex-col h-full matrix-grid-bg overflow-y-auto p-6 md:p-10 relative"
     >
       {/* Visual overlay when dragging OS files over the merge view */}
       {isFileDragOver && (
