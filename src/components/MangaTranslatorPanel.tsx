@@ -73,6 +73,100 @@ function wrapTextLines(
   return lines;
 }
 
+function rgbToHexManga(r: number, g: number, b: number): string {
+  const c = (n: number) => Math.max(0, Math.min(255, Math.round(n)));
+  return '#' + [c(r), c(g), c(b)].map((v) => v.toString(16).padStart(2, '0')).join('');
+}
+
+function medianManga(arr: number[]): number {
+  if (arr.length === 0) return 255;
+  const s = [...arr].sort((a, b) => a - b);
+  return s[Math.floor(s.length / 2)];
+}
+
+/**
+ * Samples the real bubble background color from its outer edge ring and the real
+ * original lettering ink color from contrasting interior pixels on the manga page.
+ */
+function sampleBubbleColorsFromCanvas(
+  ctx: CanvasRenderingContext2D,
+  bx: number,
+  by: number,
+  bw: number,
+  bh: number,
+  imgW: number,
+  imgH: number
+): { bgColor: string; textColor: string } {
+  const x0 = Math.max(0, Math.floor(bx));
+  const y0 = Math.max(0, Math.floor(by));
+  const w = Math.max(4, Math.min(imgW - x0, Math.ceil(bw)));
+  const h = Math.max(4, Math.min(imgH - y0, Math.ceil(bh)));
+
+  const region = ctx.getImageData(x0, y0, w, h).data;
+  const read = (lx: number, ly: number): [number, number, number] => {
+    const cx = Math.max(0, Math.min(w - 1, lx));
+    const cy = Math.max(0, Math.min(h - 1, ly));
+    const i = (cy * w + cx) * 4;
+    return [region[i], region[i + 1], region[i + 2]];
+  };
+
+  const bgR: number[] = [];
+  const bgG: number[] = [];
+  const bgB: number[] = [];
+  const sx = Math.max(1, Math.floor(w / 16));
+  const sy = Math.max(1, Math.floor(h / 16));
+  for (let x = 0; x < w; x += sx) {
+    const t = read(x, 1);
+    const b = read(x, h - 2);
+    bgR.push(t[0], b[0]);
+    bgG.push(t[1], b[1]);
+    bgB.push(t[2], b[2]);
+  }
+  for (let y = 0; y < h; y += sy) {
+    const l = read(1, y);
+    const r = read(w - 2, y);
+    bgR.push(l[0], r[0]);
+    bgG.push(l[1], r[1]);
+    bgB.push(l[2], r[2]);
+  }
+
+  const mR = medianManga(bgR);
+  const mG = medianManga(bgG);
+  const mB = medianManga(bgB);
+
+  // Sample core contrasting ink inside the inner 70% of the bubble
+  const ink: { dist: number; r: number; g: number; b: number }[] = [];
+  const ix0 = Math.floor(w * 0.15);
+  const ix1 = Math.ceil(w * 0.85);
+  const iy0 = Math.floor(h * 0.15);
+  const iy1 = Math.ceil(h * 0.85);
+  const stepX = Math.max(1, Math.floor((ix1 - ix0) / 24));
+  const stepY = Math.max(1, Math.floor((iy1 - iy0) / 24));
+  for (let y = iy0; y < iy1; y += stepY) {
+    for (let x = ix0; x < ix1; x += stepX) {
+      const [r, g, b] = read(x, y);
+      const dist = Math.hypot(r - mR, g - mG, b - mB);
+      if (dist > 40) ink.push({ dist, r, g, b });
+    }
+  }
+
+  let textColor = 0.299 * mR + 0.587 * mG + 0.114 * mB < 128 ? '#ffffff' : '#0f172a';
+  if (ink.length > 0) {
+    ink.sort((a, b) => b.dist - a.dist);
+    const top = ink.slice(0, Math.max(1, Math.floor(ink.length * 0.35)));
+    textColor = rgbToHexManga(
+      medianManga(top.map((p) => p.r)),
+      medianManga(top.map((p) => p.g)),
+      medianManga(top.map((p) => p.b))
+    );
+  }
+
+  return {
+    bgColor: rgbToHexManga(mR, mG, mB),
+    textColor,
+  };
+}
+
 function drawBubbleOnCanvas(
   ctx: CanvasRenderingContext2D,
   bubble: MangaBubble,
@@ -87,7 +181,7 @@ function drawBubbleOnCanvas(
   const h = ((ymax - ymin) / 1000) * imgH;
   if (w < 6 || h < 6) return;
 
-  // Slightly expand the mask to cleanly hide original lettering
+  // Slightly expand the mask to cleanly erase original lettering
   const padX = w * 0.08;
   const padY = h * 0.08;
   const bx = Math.max(0, x - padX);
@@ -95,9 +189,22 @@ function drawBubbleOnCanvas(
   const bw = Math.min(imgW - bx, w + padX * 2);
   const bh = Math.min(imgH - by, h + padY * 2);
 
-  // Fill mask
+  // Sample real bubble background and original ink color automatically unless overridden
+  let effectiveBg = bubble.bgColor || '#ffffff';
+  let effectiveText = bubble.textColor || '#0f172a';
+  if (bubble.autoColor !== false) {
+    try {
+      const sampled = sampleBubbleColorsFromCanvas(ctx, bx, by, bw, bh, imgW, imgH);
+      effectiveBg = sampled.bgColor;
+      effectiveText = sampled.textColor;
+    } catch {
+      // Fall back to stored colors
+    }
+  }
+
+  // Fill mask seamlessly with the matched bubble background color
   ctx.save();
-  ctx.fillStyle = bubble.bgColor || '#ffffff';
+  ctx.fillStyle = effectiveBg;
   ctx.beginPath();
   if (bubble.shape === 'ellipse') {
     ctx.ellipse(bx + bw / 2, by + bh / 2, bw / 2, bh / 2, 0, 0, Math.PI * 2);
@@ -139,7 +246,7 @@ function drawBubbleOnCanvas(
   const finalSize = Math.max(7, Math.round(chosenSize * scale));
   ctx.save();
   ctx.font = `700 ${finalSize}px ${fontStack}`;
-  ctx.fillStyle = bubble.textColor || '#0f172a';
+  ctx.fillStyle = effectiveText;
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
 
@@ -963,12 +1070,26 @@ export const MangaTranslatorPanel: React.FC<MangaTranslatorPanelProps> = ({
 
                       <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
                         <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => updateBubble(b.id, { autoColor: b.autoColor === false })}
+                            className={`px-1.5 py-0.5 rounded text-[10px] font-semibold border transition-colors ${
+                              b.autoColor !== false
+                                ? 'bg-emerald-600/80 text-white border-[#00ff66]/60'
+                                : 'bg-slate-900 text-slate-400 border-slate-700 hover:text-white'
+                            }`}
+                            title="Detecta automáticamente el color real del globo y del texto original"
+                          >
+                            Auto
+                          </button>
                           <label className="flex items-center gap-1 text-slate-400">
                             <span>Fondo</span>
                             <input
                               type="color"
                               value={b.bgColor}
-                              onChange={(e) => updateBubble(b.id, { bgColor: e.target.value })}
+                              onChange={(e) =>
+                                updateBubble(b.id, { bgColor: e.target.value, autoColor: false })
+                              }
                               className="w-5 h-5 rounded cursor-pointer bg-transparent border border-slate-700"
                             />
                           </label>
@@ -977,7 +1098,9 @@ export const MangaTranslatorPanel: React.FC<MangaTranslatorPanelProps> = ({
                             <input
                               type="color"
                               value={b.textColor}
-                              onChange={(e) => updateBubble(b.id, { textColor: e.target.value })}
+                              onChange={(e) =>
+                                updateBubble(b.id, { textColor: e.target.value, autoColor: false })
+                              }
                               className="w-5 h-5 rounded cursor-pointer bg-transparent border border-slate-700"
                             />
                           </label>

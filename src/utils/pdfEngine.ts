@@ -103,9 +103,130 @@ export async function renderPageToCanvas(
   };
 }
 
+function rgbToHexStr(r: number, g: number, b: number): string {
+  const clamp = (n: number) => Math.max(0, Math.min(255, Math.round(n)));
+  return (
+    '#' +
+    [clamp(r), clamp(g), clamp(b)]
+      .map((v) => v.toString(16).padStart(2, '0'))
+      .join('')
+  );
+}
+
+function medianChannel(values: number[]): number {
+  if (values.length === 0) return 0;
+  const sorted = [...values].sort((a, b) => a - b);
+  return sorted[Math.floor(sorted.length / 2)];
+}
+
+/**
+ * Samples the real background color around a text run and the real foreground ink color
+ * from the rendered PDF page canvas.
+ */
+function sampleTextAndBgColors(
+  imgData: ImageData,
+  canvasW: number,
+  canvasH: number,
+  scale: number,
+  pageHeightPt: number,
+  pdfX: number,
+  pdfY: number,
+  pdfWidth: number,
+  fontSize: number
+): { textColor: string; bgColor: string } {
+  const data = imgData.data;
+  const left = Math.max(0, Math.floor(pdfX * scale));
+  const right = Math.min(canvasW - 1, Math.ceil((pdfX + Math.max(6, pdfWidth)) * scale));
+  const top = Math.max(0, Math.floor((pageHeightPt - pdfY - fontSize * 0.85) * scale));
+  const bottom = Math.min(canvasH - 1, Math.ceil((pageHeightPt - pdfY + fontSize * 0.2) * scale));
+
+  const readPx = (x: number, y: number): [number, number, number] => {
+    const cx = Math.max(0, Math.min(canvasW - 1, x));
+    const cy = Math.max(0, Math.min(canvasH - 1, y));
+    const idx = (cy * canvasW + cx) * 4;
+    return [data[idx], data[idx + 1], data[idx + 2]];
+  };
+
+  // Sample background from a quiet ring right outside the original glyph box
+  const bgR: number[] = [];
+  const bgG: number[] = [];
+  const bgB: number[] = [];
+  const stepX = Math.max(1, Math.floor((right - left) / 24));
+
+  for (let x = Math.max(0, left - 2); x <= Math.min(canvasW - 1, right + 2); x += stepX) {
+    for (const dy of [-2, -3]) {
+      const pTop = readPx(x, top + dy);
+      bgR.push(pTop[0]);
+      bgG.push(pTop[1]);
+      bgB.push(pTop[2]);
+    }
+    for (const dy of [2, 3]) {
+      const pBot = readPx(x, bottom + dy);
+      bgR.push(pBot[0]);
+      bgG.push(pBot[1]);
+      bgB.push(pBot[2]);
+    }
+  }
+  const midY = Math.floor((top + bottom) / 2);
+  for (const dx of [-3, -2]) {
+    const pL = readPx(left + dx, midY);
+    bgR.push(pL[0]);
+    bgG.push(pL[1]);
+    bgB.push(pL[2]);
+  }
+  for (const dx of [2, 3]) {
+    const pR = readPx(right + dx, midY);
+    bgR.push(pR[0]);
+    bgG.push(pR[1]);
+    bgB.push(pR[2]);
+  }
+
+  const bR = bgR.length > 0 ? medianChannel(bgR) : 255;
+  const bG = bgG.length > 0 ? medianChannel(bgG) : 255;
+  const bB = bgB.length > 0 ? medianChannel(bgB) : 255;
+  const bgColor = rgbToHexStr(bR, bG, bB);
+
+  // Sample foreground ink color: find pixels inside the glyph box with highest contrast vs bg
+  const samples: { dist: number; r: number; g: number; b: number }[] = [];
+  const sampleStepX = Math.max(1, Math.floor((right - left) / 48));
+  const sampleStepY = Math.max(1, Math.floor((bottom - top) / 14));
+
+  for (let y = top; y <= bottom; y += sampleStepY) {
+    for (let x = left; x <= right; x += sampleStepX) {
+      const [r, g, b] = readPx(x, y);
+      const dist = Math.hypot(r - bR, g - bG, b - bB);
+      if (dist >= 32) {
+        samples.push({ dist, r, g, b });
+      }
+    }
+  }
+
+  if (samples.length === 0) {
+    const luma = 0.299 * bR + 0.587 * bG + 0.114 * bB;
+    return {
+      textColor: luma < 128 ? '#ffffff' : '#000000',
+      bgColor,
+    };
+  }
+
+  // Take the strongest 35% contrasting pixels (core strokes, avoiding anti-aliased edges)
+  samples.sort((a, b) => b.dist - a.dist);
+  const coreCount = Math.max(1, Math.floor(samples.length * 0.35));
+  const core = samples.slice(0, coreCount);
+  const tR = medianChannel(core.map((s) => s.r));
+  const tG = medianChannel(core.map((s) => s.g));
+  const tB = medianChannel(core.map((s) => s.b));
+
+  return {
+    textColor: rgbToHexStr(tR, tG, tB),
+    bgColor,
+  };
+}
+
 /**
  * Extracts native text elements on a page with exact coordinates (in PDF points)
  * and groups adjacent runs on the same line into coherent editable text blocks.
+ * Also samples each line's real ink color and underlying background color from the rendered page.
  */
 export async function extractPageNativeTexts(
   pdfBytes: Uint8Array,
@@ -116,6 +237,27 @@ export async function extractPageNativeTexts(
     const pdfDoc = await loadingTask.promise;
     const page = await pdfDoc.getPage(pageNumber);
     const textContent = await page.getTextContent();
+    const baseViewport = page.getViewport({ scale: 1 });
+    const sampleScale = 1.5;
+    let sampledImgData: ImageData | null = null;
+    let sampleW = 0;
+    let sampleH = 0;
+    try {
+      const sv = page.getViewport({ scale: sampleScale });
+      const off = document.createElement('canvas');
+      off.width = Math.max(1, Math.floor(sv.width));
+      off.height = Math.max(1, Math.floor(sv.height));
+      const offCtx = off.getContext('2d', { willReadFrequently: true });
+      if (offCtx) {
+        // @ts-ignore
+        await page.render({ canvasContext: offCtx, viewport: sv }).promise;
+        sampleW = off.width;
+        sampleH = off.height;
+        sampledImgData = offCtx.getImageData(0, 0, sampleW, sampleH);
+      }
+    } catch {
+      sampledImgData = null;
+    }
 
     interface RawRun {
       str: string;
@@ -191,6 +333,21 @@ export async function extractPageNativeTexts(
           detectedFamily = 'Courier';
         }
 
+        const lineWidth = Math.max(totalWidth, trimmed.length * first.fontSize * 0.5);
+        const sampled = sampledImgData
+          ? sampleTextAndBgColors(
+              sampledImgData,
+              sampleW,
+              sampleH,
+              sampleScale,
+              baseViewport.height,
+              first.pdfX,
+              first.pdfY,
+              lineWidth,
+              first.fontSize
+            )
+          : { textColor: '#000000', bgColor: '#ffffff' };
+
         lines.push({
           id: `native-${pageNumber}-${lines.length}-${Math.round(first.pdfX)}-${Math.round(first.pdfY)}`,
           pageNumber,
@@ -198,7 +355,7 @@ export async function extractPageNativeTexts(
           currentText: trimmed,
           pdfX: first.pdfX,
           pdfY: first.pdfY,
-          pdfWidth: Math.max(totalWidth, trimmed.length * first.fontSize * 0.5),
+          pdfWidth: lineWidth,
           pdfHeight: first.height || first.fontSize,
           fontSize: first.fontSize,
           originalFontSize: first.fontSize,
@@ -207,8 +364,9 @@ export async function extractPageNativeTexts(
           isBold,
           isItalic,
           isUnderline: false,
-          color: '#000000',
+          color: sampled.textColor,
           bgColor: 'transparent',
+          detectedBgColor: sampled.bgColor,
           maskBackground: false,
           isModified: false,
         });
@@ -1321,34 +1479,36 @@ export async function exportEditedPdf(
           const bottomMargin = 10;
           const availableWidth = Math.max(24, pWidth - nt.pdfX - rightMargin);
 
-          // Keep background transparent by default so themes, images, borders, and manga art remain untouched.
-          // Only draw a covering rectangle when the user explicitly chose an opaque background color or deleted the text.
+          // Erase ONLY the original text footprint using its real sampled background color
+          // so the old smaller text never ghosts behind resized/edited text, while keeping the new text transparent!
           const hasOpaqueMask = Boolean(
             nt.maskBackground && nt.bgColor && nt.bgColor !== 'transparent' && nt.bgColor !== 'none'
           );
-          const shouldEraseOriginal = hasOpaqueMask || Boolean(nt.isDeleted);
-          const maskRgb = hasOpaqueMask ? hexToRgb(nt.bgColor!) : { r: 1, g: 1, b: 1 };
+          const eraseColorHex = hasOpaqueMask
+            ? nt.bgColor!
+            : nt.detectedBgColor || '#ffffff';
+          const eraseRgb = hexToRgb(eraseColorHex);
+          const maskRgb = hasOpaqueMask ? hexToRgb(nt.bgColor!) : eraseRgb;
 
           const textToCheck = (nt.currentText || '') + (nt.originalText || '');
           const hasDescenders = /[gpyqjç,;]/i.test(textToCheck);
           const origFontSize = nt.originalFontSize ?? nt.fontSize;
 
-          if (shouldEraseOriginal) {
-            const origCapHeight = origFontSize * 0.72;
-            const origDescender = hasDescenders ? origFontSize * 0.15 : origFontSize * 0.02;
-            const origSafe = nt.originalText.trim() || 'A';
-            const origTextWidth = canUseWinAnsi(origSafe)
-              ? textFont.widthOfTextAtSize(origSafe, origFontSize)
-              : Math.max(12, origSafe.length * origFontSize * 0.65);
+          // Tight patch strictly covering the original text glyphs (does NOT cover newly grown lines or borders)
+          const origCapHeight = origFontSize * 0.78;
+          const origDescender = hasDescenders ? origFontSize * 0.22 : origFontSize * 0.1;
+          const origSafe = nt.originalText.trim() || 'A';
+          const origTextWidth = canUseWinAnsi(origSafe)
+            ? textFont.widthOfTextAtSize(origSafe, origFontSize)
+            : Math.max(12, origSafe.length * origFontSize * 0.65);
 
-            copiedPage.drawRectangle({
-              x: nt.pdfX,
-              y: Math.max(0, nt.pdfY - origDescender),
-              width: Math.min(availableWidth, Math.max(nt.pdfWidth || 0, origTextWidth)),
-              height: origCapHeight + origDescender,
-              color: rgb(maskRgb.r, maskRgb.g, maskRgb.b),
-            });
-          }
+          copiedPage.drawRectangle({
+            x: Math.max(0, nt.pdfX - 0.5),
+            y: Math.max(0, nt.pdfY - origDescender),
+            width: Math.min(availableWidth, Math.max(nt.pdfWidth || 0, origTextWidth) + 1.5),
+            height: origCapHeight + origDescender,
+            color: rgb(eraseRgb.r, eraseRgb.g, eraseRgb.b),
+          });
 
           // Write updated text wrapped strictly inside page width (and shrinking gracefully if hitting bottom margin)
           if (!nt.isDeleted && nt.currentText.trim()) {

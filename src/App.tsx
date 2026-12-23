@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState, useCallback, useRef } from 'react';
+import React, { useState, useCallback, useRef, useEffect } from 'react';
 import confetti from 'canvas-confetti';
 import {
   FileText,
@@ -63,6 +63,46 @@ const DEFAULT_PAGE_NUMBERS: PageNumberConfig = {
   margin: 24,
 };
 
+interface EditorSnapshot {
+  allAnnotations: Record<number, PageAnnotations>;
+  pages: DocumentPage[];
+  pageNumbers: PageNumberConfig;
+}
+
+const MAX_HISTORY_STEPS = 40;
+const HISTORY_COALESCE_MS = 450;
+
+function clonePageAnnotations(ann: PageAnnotations): PageAnnotations {
+  return {
+    texts: ann.texts.map((t) => ({ ...t })),
+    drawings: ann.drawings.map((d) => ({
+      ...d,
+      points: d.points.map((p) => ({ ...p })),
+    })),
+    signatures: ann.signatures.map((s) => ({ ...s })),
+    stamps: ann.stamps.map((s) => ({ ...s })),
+    redactions: ann.redactions.map((r) => ({ ...r })),
+    images: ann.images.map((img) => ({ ...img })),
+    nativeTexts: ann.nativeTexts ? ann.nativeTexts.map((nt) => ({ ...nt })) : [],
+    formFields: ann.formFields ? ann.formFields.map((ff) => ({ ...ff })) : undefined,
+  };
+}
+
+function cloneSnapshot(snapshot: EditorSnapshot): EditorSnapshot {
+  const clonedAnn: Record<number, PageAnnotations> = {};
+  for (const key of Object.keys(snapshot.allAnnotations)) {
+    const pNum = Number(key);
+    if (snapshot.allAnnotations[pNum]) {
+      clonedAnn[pNum] = clonePageAnnotations(snapshot.allAnnotations[pNum]);
+    }
+  }
+  return {
+    allAnnotations: clonedAnn,
+    pages: snapshot.pages.map((p) => ({ ...p })),
+    pageNumbers: { ...snapshot.pageNumbers },
+  };
+}
+
 export default function App() {
   const { user, isAdmin, signOutUser } = useAuth();
   const [isAccessModalOpen, setIsAccessModalOpen] = useState(false);
@@ -108,6 +148,63 @@ export default function App() {
   // Main file input ref for welcome screen
   const welcomeFileInputRef = useRef<HTMLInputElement>(null);
 
+  // Global Undo / Redo history (allAnnotations, pages, pageNumbers)
+  const latestStateRef = useRef<EditorSnapshot>({
+    allAnnotations,
+    pages,
+    pageNumbers,
+  });
+  latestStateRef.current = { allAnnotations, pages, pageNumbers };
+
+  const historyPastRef = useRef<EditorSnapshot[]>([]);
+  const historyFutureRef = useRef<EditorSnapshot[]>([]);
+  const lastHistoryPushRef = useRef<number>(0);
+  const [historyMeta, setHistoryMeta] = useState<{ undoCount: number; redoCount: number }>({
+    undoCount: 0,
+    redoCount: 0,
+  });
+
+  const syncHistoryMeta = useCallback(() => {
+    setHistoryMeta({
+      undoCount: historyPastRef.current.length,
+      redoCount: historyFutureRef.current.length,
+    });
+  }, []);
+
+  const resetHistory = useCallback(() => {
+    historyPastRef.current = [];
+    historyFutureRef.current = [];
+    lastHistoryPushRef.current = 0;
+    setHistoryMeta({ undoCount: 0, redoCount: 0 });
+  }, []);
+
+  const pushHistory = useCallback(
+    (force = false) => {
+      const now = Date.now();
+      if (
+        !force &&
+        historyPastRef.current.length > 0 &&
+        now - lastHistoryPushRef.current < HISTORY_COALESCE_MS
+      ) {
+        lastHistoryPushRef.current = now;
+        if (historyFutureRef.current.length > 0) {
+          historyFutureRef.current = [];
+          syncHistoryMeta();
+        }
+        return;
+      }
+
+      historyPastRef.current = [
+        ...historyPastRef.current.slice(-(MAX_HISTORY_STEPS - 1)),
+        cloneSnapshot(latestStateRef.current),
+      ];
+      historyFutureRef.current = [];
+      lastHistoryPushRef.current = force ? 0 : now;
+      syncHistoryMeta();
+    },
+    [syncHistoryMeta]
+  );
+
   // Helper to get or init page annotations
   const getPageAnnotations = useCallback(
     (pageNumber: number): PageAnnotations => {
@@ -152,7 +249,8 @@ export default function App() {
       try {
         const loaded: LoadedPdfDocument = await loadPdfDocument(bytes, name);
 
-        // 1. Completely reset old document annotations and thumbnails!
+        // 1. Completely reset old document annotations, thumbnails and undo/redo history!
+        resetHistory();
         setAllAnnotations({});
         setThumbnails({});
         setPageNumbers(DEFAULT_PAGE_NUMBERS);
@@ -202,6 +300,7 @@ export default function App() {
 
   // Close active document to return to welcome screen
   const handleCloseDocument = () => {
+    resetHistory();
     setPdfBytes(null);
     setDocumentName('');
     setPages([]);
@@ -249,7 +348,8 @@ export default function App() {
 
   // Page manipulations
   const handleRotatePage = (index: number) => {
-    if (!pdfBytes) return;
+    if (!pdfBytes || !pages[index]) return;
+    pushHistory(true);
     setPages((prev) => {
       const updated = [...prev];
       const page = updated[index];
@@ -261,6 +361,8 @@ export default function App() {
   };
 
   const handleDuplicatePage = (index: number) => {
+    if (!pages[index]) return;
+    pushHistory(true);
     setPages((prev) => {
       const updated = [...prev];
       const toDuplicate = updated[index];
@@ -274,7 +376,8 @@ export default function App() {
   };
 
   const handleDeletePage = (index: number) => {
-    if (pages.length <= 1) return;
+    if (pages.length <= 1 || !pages[index]) return;
+    pushHistory(true);
     setPages((prev) => prev.filter((_, i) => i !== index));
     if (activePageIndex >= pages.length - 1) {
       setActivePageIndex(Math.max(0, pages.length - 2));
@@ -284,6 +387,7 @@ export default function App() {
   const handleMovePage = (fromIndex: number, direction: 'up' | 'down') => {
     const targetIndex = direction === 'up' ? fromIndex - 1 : fromIndex + 1;
     if (targetIndex < 0 || targetIndex >= pages.length) return;
+    pushHistory(true);
 
     setPages((prev) => {
       const updated = [...prev];
@@ -295,13 +399,26 @@ export default function App() {
   };
 
   // Annotations update for active page
-  const handleUpdateActivePageAnnotations = (newAnnotations: PageAnnotations) => {
+  const handleUpdateActivePageAnnotations = (
+    newAnnotations: PageAnnotations,
+    options?: { recordHistory?: boolean; forceHistory?: boolean }
+  ) => {
     const currentPage = pages[activePageIndex];
     if (!currentPage) return;
-    setAllAnnotations((prev) => ({
-      ...prev,
-      [currentPage.pageNumber]: newAnnotations,
-    }));
+    if (options?.recordHistory !== false) {
+      pushHistory(Boolean(options?.forceHistory));
+    }
+    setAllAnnotations((prev) => {
+      const next = {
+        ...prev,
+        [currentPage.pageNumber]: newAnnotations,
+      };
+      latestStateRef.current = {
+        ...latestStateRef.current,
+        allAnnotations: next,
+      };
+      return next;
+    });
   };
 
   // Add signature (stored in PDF points, preserving exact natural aspect ratio)
@@ -333,10 +450,13 @@ export default function App() {
       label,
     };
 
-    handleUpdateActivePageAnnotations({
-      ...currentAnn,
-      signatures: [...currentAnn.signatures, newSig],
-    });
+    handleUpdateActivePageAnnotations(
+      {
+        ...currentAnn,
+        signatures: [...currentAnn.signatures, newSig],
+      },
+      { forceHistory: true }
+    );
     setActiveTool('select');
     setSuccessNotice('Firma insertada. Arrástrala o redimensiónala desde la esquina inferior derecha.');
     setTimeout(() => setSuccessNotice(null), 4000);
@@ -359,10 +479,13 @@ export default function App() {
       date,
     };
 
-    handleUpdateActivePageAnnotations({
-      ...currentAnn,
-      stamps: [...currentAnn.stamps, newStamp],
-    });
+    handleUpdateActivePageAnnotations(
+      {
+        ...currentAnn,
+        stamps: [...currentAnn.stamps, newStamp],
+      },
+      { forceHistory: true }
+    );
     setActiveTool('select');
   };
 
@@ -386,10 +509,13 @@ export default function App() {
       dataUrl,
     };
 
-    handleUpdateActivePageAnnotations({
-      ...currentAnn,
-      images: [...currentAnn.images, newImg],
-    });
+    handleUpdateActivePageAnnotations(
+      {
+        ...currentAnn,
+        images: [...currentAnn.images, newImg],
+      },
+      { forceHistory: true }
+    );
     setActiveTool('select');
     setSuccessNotice('Sello PNG insertado. Puedes moverlo o cambiar su tamaño libremente.');
     setTimeout(() => setSuccessNotice(null), 4000);
@@ -451,10 +577,13 @@ export default function App() {
       placeholder: 'Escribe aquí...',
       label: 'Campo de texto manual',
     };
-    handleUpdateActivePageAnnotations({
-      ...currentAnn,
-      formFields: [...(currentAnn.formFields || []), newField],
-    });
+    handleUpdateActivePageAnnotations(
+      {
+        ...currentAnn,
+        formFields: [...(currentAnn.formFields || []), newField],
+      },
+      { forceHistory: true }
+    );
   };
 
   // Batch resize font size across active page or entire document
@@ -520,7 +649,12 @@ export default function App() {
         nextAnnotations[pNum] = { ...cur, nativeTexts, texts };
       }
 
+      pushHistory(true);
       setAllAnnotations(nextAnnotations);
+      latestStateRef.current = {
+        ...latestStateRef.current,
+        allAnnotations: nextAnnotations,
+      };
       setSuccessNotice(
         options.mode === 'fixed'
           ? `Tamaño unificado a ${options.value} pt (${updatedCount} textos actualizados).`
@@ -540,6 +674,7 @@ export default function App() {
         ? new Set([pages[activePageIndex].pageNumber])
         : new Set(pages.map((p) => p.pageNumber));
 
+    pushHistory(true);
     setAllAnnotations((prev) => {
       const next = { ...prev };
       for (const pNum of targetPageNums) {
@@ -557,6 +692,10 @@ export default function App() {
           }),
         };
       }
+      latestStateRef.current = {
+        ...latestStateRef.current,
+        allAnnotations: next,
+      };
       return next;
     });
     setSuccessNotice('Tamaños de letra restaurados a los originales del PDF.');
@@ -580,10 +719,13 @@ export default function App() {
           height: 80,
           dataUrl: e.target.result,
         };
-        handleUpdateActivePageAnnotations({
-          ...currentAnn,
-          images: [...currentAnn.images, newImg],
-        });
+        handleUpdateActivePageAnnotations(
+          {
+            ...currentAnn,
+            images: [...currentAnn.images, newImg],
+          },
+          { forceHistory: true }
+        );
         setActiveTool('select');
       }
     };
@@ -595,23 +737,138 @@ export default function App() {
     const currentPage = pages[activePageIndex];
     if (!currentPage) return;
     const currentAnn = getPageAnnotations(currentPage.pageNumber);
-    handleUpdateActivePageAnnotations({
-      ...currentAnn,
-      drawings: [],
-    });
+    if (currentAnn.drawings.length === 0) return;
+    handleUpdateActivePageAnnotations(
+      {
+        ...currentAnn,
+        drawings: [],
+      },
+      { forceHistory: true }
+    );
   };
 
-  // Undo last drawing for active page
-  const handleUndoLastDrawing = () => {
-    const currentPage = pages[activePageIndex];
-    if (!currentPage) return;
-    const currentAnn = getPageAnnotations(currentPage.pageNumber);
-    if (currentAnn.drawings.length === 0) return;
-    handleUpdateActivePageAnnotations({
-      ...currentAnn,
-      drawings: currentAnn.drawings.slice(0, -1),
-    });
-  };
+  // Refresh thumbnails for any page whose rotation changed on Undo/Redo
+  const refreshChangedThumbnails = useCallback(
+    (prevPages: DocumentPage[], nextPages: DocumentPage[]) => {
+      if (!pdfBytes) return;
+      const prevRotationByPage = new Map<number, number>();
+      for (const p of prevPages) {
+        prevRotationByPage.set(p.pageNumber, p.rotation);
+      }
+      const updated = new Set<number>();
+      for (const p of nextPages) {
+        if (updated.has(p.pageNumber)) continue;
+        const prevRot = prevRotationByPage.get(p.pageNumber);
+        if (prevRot !== undefined && prevRot !== p.rotation) {
+          updated.add(p.pageNumber);
+          void updateThumbnailForPage(pdfBytes, p.pageNumber, p.rotation);
+        }
+      }
+    },
+    [pdfBytes, updateThumbnailForPage]
+  );
+
+  // Global Undo (Ctrl+Z)
+  const handleUndo = useCallback(() => {
+    if (historyPastRef.current.length === 0) return;
+    const current = cloneSnapshot(latestStateRef.current);
+    const previous = historyPastRef.current[historyPastRef.current.length - 1];
+    historyPastRef.current = historyPastRef.current.slice(0, -1);
+    historyFutureRef.current = [
+      ...historyFutureRef.current.slice(-(MAX_HISTORY_STEPS - 1)),
+      current,
+    ];
+    lastHistoryPushRef.current = 0;
+
+    const restored = cloneSnapshot(previous);
+    refreshChangedThumbnails(current.pages, restored.pages);
+    latestStateRef.current = restored;
+    setAllAnnotations(restored.allAnnotations);
+    setPages(restored.pages);
+    setPageNumbers(restored.pageNumbers);
+    setActivePageIndex((prevIdx) =>
+      Math.min(prevIdx, Math.max(0, restored.pages.length - 1))
+    );
+    syncHistoryMeta();
+  }, [refreshChangedThumbnails, syncHistoryMeta]);
+
+  // Global Redo (Ctrl+Y / Ctrl+Shift+Z)
+  const handleRedo = useCallback(() => {
+    if (historyFutureRef.current.length === 0) return;
+    const current = cloneSnapshot(latestStateRef.current);
+    const nextSnap = historyFutureRef.current[historyFutureRef.current.length - 1];
+    historyFutureRef.current = historyFutureRef.current.slice(0, -1);
+    historyPastRef.current = [
+      ...historyPastRef.current.slice(-(MAX_HISTORY_STEPS - 1)),
+      current,
+    ];
+    lastHistoryPushRef.current = 0;
+
+    const restored = cloneSnapshot(nextSnap);
+    refreshChangedThumbnails(current.pages, restored.pages);
+    latestStateRef.current = restored;
+    setAllAnnotations(restored.allAnnotations);
+    setPages(restored.pages);
+    setPageNumbers(restored.pageNumbers);
+    setActivePageIndex((prevIdx) =>
+      Math.min(prevIdx, Math.max(0, restored.pages.length - 1))
+    );
+    syncHistoryMeta();
+  }, [refreshChangedThumbnails, syncHistoryMeta]);
+
+  // Keyboard shortcuts: Ctrl/Cmd+Z = Deshacer, Ctrl/Cmd+Y or Ctrl/Cmd+Shift+Z = Rehacer
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (currentView !== 'editor' || !pdfBytes) return;
+      if (
+        isSignatureModalOpen ||
+        isPageNumbersModalOpen ||
+        isGlobalFontModalOpen ||
+        isAccessModalOpen
+      ) {
+        return;
+      }
+
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+
+      const isMod = e.ctrlKey || e.metaKey;
+      if (!isMod || e.altKey) return;
+      const key = e.key.toLowerCase();
+
+      if (key === 'z' && !e.shiftKey) {
+        if (historyPastRef.current.length > 0) {
+          e.preventDefault();
+          handleUndo();
+        }
+      } else if ((key === 'y' && !e.shiftKey) || (key === 'z' && e.shiftKey)) {
+        if (historyFutureRef.current.length > 0) {
+          e.preventDefault();
+          handleRedo();
+        }
+      }
+    };
+
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [
+    currentView,
+    pdfBytes,
+    isSignatureModalOpen,
+    isPageNumbersModalOpen,
+    isGlobalFontModalOpen,
+    isAccessModalOpen,
+    handleUndo,
+    handleRedo,
+  ]);
 
   // Export edited PDF with exact coordinates
   const handleExportPdf = async () => {
@@ -810,8 +1067,12 @@ export default function App() {
                 }}
                 onUploadImageOverlay={handleUploadImageOverlay}
                 onClearPageDrawings={handleClearPageDrawings}
-                onUndoLastDrawing={handleUndoLastDrawing}
-                canUndo={!!activeAnn && activeAnn.drawings.length > 0}
+                onUndo={handleUndo}
+                onRedo={handleRedo}
+                canUndo={historyMeta.undoCount > 0}
+                canRedo={historyMeta.redoCount > 0}
+                undoCount={historyMeta.undoCount}
+                redoCount={historyMeta.redoCount}
                 modifiedCount={activeAnn?.nativeTexts?.filter((t) => t.isModified).length || 0}
                 formFieldsCount={activeAnn?.formFields?.length || 0}
                 pageNumbersEnabled={pageNumbers.enabled}
@@ -1023,12 +1284,20 @@ export default function App() {
         config={pageNumbers}
         totalPages={Math.max(1, pages.length)}
         onApply={(next) => {
+          pushHistory(true);
           setPageNumbers(next);
+          latestStateRef.current = { ...latestStateRef.current, pageNumbers: next };
           setSuccessNotice('Números de página aplicados. Se incluirán automáticamente al guardar el PDF.');
           setTimeout(() => setSuccessNotice(null), 4000);
         }}
         onRemove={() => {
-          setPageNumbers((prev) => ({ ...prev, enabled: false }));
+          if (!pageNumbers.enabled) return;
+          pushHistory(true);
+          setPageNumbers((prev) => {
+            const next = { ...prev, enabled: false };
+            latestStateRef.current = { ...latestStateRef.current, pageNumbers: next };
+            return next;
+          });
           setSuccessNotice('Números de página quitados.');
           setTimeout(() => setSuccessNotice(null), 3000);
         }}

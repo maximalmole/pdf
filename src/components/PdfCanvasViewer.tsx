@@ -56,7 +56,10 @@ interface PdfCanvasViewerProps {
   isUnderline: boolean;
   textBgColor: string;
   annotations: PageAnnotations;
-  onUpdateAnnotations: (newAnnotations: PageAnnotations) => void;
+  onUpdateAnnotations: (
+    newAnnotations: PageAnnotations,
+    options?: { recordHistory?: boolean; forceHistory?: boolean }
+  ) => void;
   pageNumbers?: PageNumberConfig;
   pageIndex0?: number;
   onAddManualFormField?: (ptX: number, ptY: number) => void;
@@ -130,10 +133,13 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
     if (pdfBytes && (!annotations.nativeTexts || annotations.nativeTexts.length === 0)) {
       extractPageNativeTexts(pdfBytes, activePageNumber).then((lines) => {
         if (isMounted && lines.length > 0) {
-          onUpdateAnnotations({
-            ...annotations,
-            nativeTexts: lines,
-          });
+          onUpdateAnnotations(
+            {
+              ...annotations,
+              nativeTexts: lines,
+            },
+            { recordHistory: false }
+          );
         }
       });
     }
@@ -824,12 +830,27 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
                 const hasOpaqueBg = Boolean(
                   nt.maskBackground && nt.bgColor && nt.bgColor !== 'transparent' && nt.bgColor !== 'none'
                 );
+                const eraseBgColor = hasOpaqueBg
+                  ? nt.bgColor!
+                  : nt.detectedBgColor || '#ffffff';
                 const maskBgColor = hasOpaqueBg ? nt.bgColor! : 'transparent';
                 const desiredWidth = Math.max(screenWidth, (nt.currentText.length + 1) * (nt.fontSize || 12) * scale * 0.58);
                 const clampedWidth = Math.min(maxAvailableWidth, desiredWidth);
                 return (
+                  <React.Fragment key={nt.id}>
+                    {/* Tight erase patch over ONLY the original text box so it doesn't ghost behind editing */}
+                    <div
+                      aria-hidden="true"
+                      className="absolute pointer-events-none z-30"
+                      style={{
+                        left: `${Math.max(0, screenLeft - 1)}px`,
+                        top: `${Math.max(0, screenTop - 1)}px`,
+                        width: `${screenWidth + 2}px`,
+                        height: `${screenHeight + 2}px`,
+                        backgroundColor: eraseBgColor,
+                      }}
+                    />
                   <div
-                    key={nt.id}
                     className="absolute z-40 ring-2 ring-emerald-500 rounded p-0 flex flex-col shadow-2xl"
                     style={{
                       left: `${screenLeft}px`,
@@ -1026,20 +1047,36 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
                       />
                     </div>
                   </div>
+                  </React.Fragment>
                 );
               }
 
-              // Modified text run: transparent by default so themes, images, and manga art stay intact
+              // Modified text run: erase ONLY original text footprint with matched bg color, keep grown text transparent in its original color
               if (isModified) {
                 const hasOpaqueBg = Boolean(
                   nt.maskBackground && nt.bgColor && nt.bgColor !== 'transparent' && nt.bgColor !== 'none'
                 );
+                const eraseBgColor = hasOpaqueBg
+                  ? nt.bgColor!
+                  : nt.detectedBgColor || '#ffffff';
                 const maskBgColor = hasOpaqueBg ? nt.bgColor! : 'transparent';
                 const desiredWidth = Math.max(screenWidth, nt.currentText.length * (nt.fontSize || 12) * scale * 0.58);
                 const fitsSingleLine = desiredWidth <= maxAvailableWidth;
                 return (
+                  <React.Fragment key={nt.id}>
+                    {/* Exact-footprint erase patch removing ONLY the old text underneath */}
+                    <div
+                      aria-hidden="true"
+                      className="absolute pointer-events-none z-10"
+                      style={{
+                        left: `${Math.max(0, screenLeft - 1)}px`,
+                        top: `${Math.max(0, screenTop - 1)}px`,
+                        width: `${screenWidth + 2}px`,
+                        height: `${screenHeight + 2}px`,
+                        backgroundColor: eraseBgColor,
+                      }}
+                    />
                   <div
-                    key={nt.id}
                     onClick={() => {
                       setEditingNativeTextId(nt.id);
                       if (nt.color) onColorChange?.(nt.color);
@@ -1071,6 +1108,7 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
                     </span>
                     <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 shrink-0 ml-1 mt-1 opacity-70 group-hover:opacity-100" title="Modificado" />
                   </div>
+                  </React.Fragment>
                 );
               }
 

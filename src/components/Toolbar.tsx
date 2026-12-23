@@ -9,7 +9,8 @@ import {
   Stamp,
   EyeOff,
   Image as ImageIcon,
-  RotateCcw,
+  Undo2,
+  Redo2,
   Trash2,
   Bold,
   Italic,
@@ -50,8 +51,12 @@ interface ToolbarProps {
   onOpenStampModal: () => void;
   onUploadImageOverlay: (file: File) => void;
   onClearPageDrawings: () => void;
-  onUndoLastDrawing: () => void;
+  onUndo: () => void;
+  onRedo: () => void;
   canUndo: boolean;
+  canRedo: boolean;
+  undoCount?: number;
+  redoCount?: number;
   modifiedCount?: number;
   formFieldsCount?: number;
   pageNumbersEnabled?: boolean;
@@ -112,8 +117,12 @@ export const Toolbar: React.FC<ToolbarProps> = ({
   onOpenStampModal,
   onUploadImageOverlay,
   onClearPageDrawings,
-  onUndoLastDrawing,
+  onUndo,
+  onRedo,
   canUndo,
+  canRedo,
+  undoCount = 0,
+  redoCount = 0,
   modifiedCount = 0,
   formFieldsCount = 0,
   pageNumbersEnabled = false,
@@ -538,22 +547,45 @@ export const Toolbar: React.FC<ToolbarProps> = ({
           </div>
         )}
 
-        {/* Undo & Clear for drawings */}
+        {/* Global Undo / Redo & Clear for drawings */}
         <div className="flex items-center gap-1 bg-slate-900/90 p-1 rounded-lg border border-slate-800">
           <button
             type="button"
-            onClick={onUndoLastDrawing}
+            onClick={onUndo}
             disabled={!canUndo}
-            title="Deshacer último trazo"
-            className="p-1 rounded text-slate-400 hover:text-slate-200 bg-slate-800/80 hover:bg-slate-700 disabled:opacity-40 disabled:pointer-events-none"
+            title={
+              undoCount > 0
+                ? `Deshacer última acción (Ctrl+Z) · ${undoCount} en historial`
+                : 'Deshacer (Ctrl+Z)'
+            }
+            aria-label="Deshacer"
+            className="flex items-center gap-1 px-1.5 py-1 rounded text-slate-300 hover:text-[#00ff66] bg-slate-800/80 hover:bg-emerald-950/50 transition-colors disabled:opacity-35 disabled:pointer-events-none"
           >
-            <RotateCcw className="w-3.5 h-3.5" />
+            <Undo2 className="w-3.5 h-3.5" />
+            <span className="hidden 2xl:inline text-[11px] font-medium">Deshacer</span>
           </button>
+          <button
+            type="button"
+            onClick={onRedo}
+            disabled={!canRedo}
+            title={
+              redoCount > 0
+                ? `Rehacer acción (Ctrl+Y) · ${redoCount} disponibles`
+                : 'Rehacer (Ctrl+Y)'
+            }
+            aria-label="Rehacer"
+            className="flex items-center gap-1 px-1.5 py-1 rounded text-slate-300 hover:text-[#00ff66] bg-slate-800/80 hover:bg-emerald-950/50 transition-colors disabled:opacity-35 disabled:pointer-events-none"
+          >
+            <Redo2 className="w-3.5 h-3.5" />
+            <span className="hidden 2xl:inline text-[11px] font-medium">Rehacer</span>
+          </button>
+          <div className="h-4 w-px bg-slate-800 mx-0.5" />
           <button
             type="button"
             onClick={onClearPageDrawings}
             title="Borrar todos los trazos de esta página"
-            className="p-1 rounded text-slate-400 hover:text-rose-400 bg-slate-800/80 hover:bg-slate-700"
+            aria-label="Borrar todos los trazos"
+            className="p-1 rounded text-slate-400 hover:text-rose-400 bg-slate-800/80 hover:bg-slate-700 transition-colors"
           >
             <Trash2 className="w-3.5 h-3.5" />
           </button>

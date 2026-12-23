@@ -140,7 +140,8 @@ export interface EditablePdfText {
   isUnderline?: boolean;
   color?: string;
   bgColor?: string; // 'transparent' | '#ffffff' | custom hex
-  maskBackground?: boolean; // false by default so PDF structures/lines are not wiped out
+  detectedBgColor?: string; // sampled background color right behind original PDF text
+  maskBackground?: boolean; // false by default so new/grown text stays transparent
   isModified: boolean;
   isDeleted?: boolean;
 }
@@ -253,6 +254,7 @@ export interface MangaBubble {
   translatedText: string;
   bgColor: string;
   textColor: string;
+  autoColor?: boolean;
   fontSizeScale: number;
   enabled: boolean;
   shape: 'ellipse' | 'rect';
