@@ -209,21 +209,54 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
    * `nt.pdfX` is from left in PDF points.
    * `nt.pdfY` is the baseline from bottom in PDF points.
    */
+  // Exact footprint of the ORIGINAL PDF text glyphs (never shifts or shrinks/swells when user resizes fontSize)
+  const getOriginalNativeTextViewportBox = (nt: EditablePdfText) => {
+    const baselineFromTopPt = pagePtHeight - nt.pdfY;
+    const origFontSize = nt.originalFontSize ?? nt.fontSize ?? 12;
+    const origText = nt.originalText || '';
+    const hasDescenders = /[gpyqjç,;()[\]{}]/i.test(origText);
+
+    // Cover full cap height + Spanish accents (Á É Í Ó Ú Ñ) and full descenders (g p y q j)
+    const capHeightPt = origFontSize * 0.92;
+    const descenderPt = hasDescenders ? origFontSize * 0.30 : origFontSize * 0.14;
+
+    const topPt = baselineFromTopPt - capHeightPt;
+    const heightPt = capHeightPt + descenderPt;
+
+    const widthPt = Math.max(
+      nt.pdfWidth || 0,
+      origText.trim().length * origFontSize * 0.56,
+      12
+    );
+
+    const screenLeft = nt.pdfX * scale;
+    const screenTop = topPt * scale;
+    const screenWidth = Math.min(Math.max(8, canvasDimensions.width - screenLeft), widthPt * scale);
+    const screenHeight = heightPt * scale;
+
+    return { screenLeft, screenTop, screenWidth, screenHeight };
+  };
+
   const getNativeTextViewportBox = (nt: EditablePdfText) => {
     // Distance from top of page to text baseline in PDF points
     const baselineFromTopPt = pagePtHeight - nt.pdfY;
     const textToCheck = (nt.currentText || '') + (nt.originalText || '');
     const hasDescenders = /[gpyqjç,;]/i.test(textToCheck);
 
-    const capHeightPt = nt.fontSize * 0.72;
-    const descenderPt = hasDescenders ? nt.fontSize * 0.15 : nt.fontSize * 0.02;
+    const currentFontSize = nt.fontSize || 12;
+    const capHeightPt = currentFontSize * 0.84;
+    const descenderPt = hasDescenders ? currentFontSize * 0.22 : currentFontSize * 0.08;
 
     const topPt = baselineFromTopPt - capHeightPt;
     const heightPt = capHeightPt + descenderPt;
 
-    // Accurate typographic width of text without overshooting into adjacent columns or lines
-    const charCount = Math.max((nt.currentText || '').trim().length, (nt.originalText || '').trim().length);
-    const textWidthPt = Math.max(16, charCount * (nt.fontSize || 12) * 0.54);
+    // Accurate typographic width of current text (or original PDF width) without drifting off baseline
+    const charCount = (nt.currentText || '').trim().length;
+    const textWidthPt = Math.max(
+      16,
+      charCount * currentFontSize * 0.54,
+      currentFontSize === (nt.originalFontSize ?? currentFontSize) ? (nt.pdfWidth || 0) : 0
+    );
 
     const screenLeft = nt.pdfX * scale;
     const screenTop = topPt * scale;
@@ -392,10 +425,11 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
     if (!annotations.nativeTexts) return;
     const updated = annotations.nativeTexts.map((nt) => {
       if (nt.id === id) {
+        const origSize = nt.originalFontSize ?? nt.fontSize;
         return {
           ...nt,
           currentText: newText,
-          isModified: newText !== nt.originalText,
+          isModified: newText !== nt.originalText || nt.fontSize !== origSize || Boolean(nt.isDeleted),
         };
       }
       return nt;
@@ -413,6 +447,7 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
         return {
           ...nt,
           currentText: nt.originalText,
+          fontSize: nt.originalFontSize ?? nt.fontSize,
           isModified: false,
           isDeleted: false,
         };
@@ -793,22 +828,24 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
             {/* IN-PLACE NATIVE TEXT EDITORS (100% Exact Alignment)  */}
             {/* ---------------------------------------------------- */}
             {nativeTexts.map((nt) => {
+              const origBox = getOriginalNativeTextViewportBox(nt);
               const { screenLeft, screenTop, screenWidth, screenHeight } = getNativeTextViewportBox(nt);
               const isEditing = editingNativeTextId === nt.id;
               const isModified = nt.isModified;
               const isDeleted = nt.isDeleted;
 
-              // If deleted, mask it with white
+              // If deleted, mask the exact original footprint with matched background color
               if (isDeleted) {
                 return (
                   <div
                     key={nt.id}
-                    className="absolute bg-white border border-rose-300/40 rounded flex items-center justify-end px-1"
+                    className="absolute border border-rose-300/40 rounded flex items-center justify-end px-1 z-10"
                     style={{
-                      left: `${screenLeft - 2}px`,
-                      top: `${screenTop - 1}px`,
-                      width: `${screenWidth + 6}px`,
-                      height: `${screenHeight + 2}px`,
+                      left: `${Math.max(0, origBox.screenLeft - 1)}px`,
+                      top: `${Math.max(0, origBox.screenTop - 1)}px`,
+                      width: `${origBox.screenWidth + 3}px`,
+                      height: `${origBox.screenHeight + 2}px`,
+                      backgroundColor: nt.detectedBgColor || '#ffffff',
                     }}
                   >
                     <button
@@ -843,10 +880,10 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
                       aria-hidden="true"
                       className="absolute pointer-events-none z-30"
                       style={{
-                        left: `${Math.max(0, screenLeft - 1)}px`,
-                        top: `${Math.max(0, screenTop - 1)}px`,
-                        width: `${screenWidth + 2}px`,
-                        height: `${screenHeight + 2}px`,
+                        left: `${Math.max(0, origBox.screenLeft - 1)}px`,
+                        top: `${Math.max(0, origBox.screenTop - 1)}px`,
+                        width: `${origBox.screenWidth + 3}px`,
+                        height: `${origBox.screenHeight + 2}px`,
                         backgroundColor: eraseBgColor,
                       }}
                     />
@@ -1037,7 +1074,7 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
                         }}
                         className="w-full bg-transparent border-none outline-none px-0.5 py-0 leading-none m-0"
                         style={{
-                          fontSize: `${Math.round((nt.fontSize || 12) * scale)}px`,
+                          fontSize: `${((nt.fontSize || 12) * scale).toFixed(2)}px`,
                           fontFamily: getFontCssFamily(nt.fontFamily),
                           fontWeight: nt.isBold ? 'bold' : 'normal',
                           fontStyle: nt.isItalic ? 'italic' : 'normal',
@@ -1064,15 +1101,15 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
                 const fitsSingleLine = desiredWidth <= maxAvailableWidth;
                 return (
                   <React.Fragment key={nt.id}>
-                    {/* Exact-footprint erase patch removing ONLY the old text underneath */}
+                    {/* Exact-footprint erase patch anchored strictly to the ORIGINAL text box */}
                     <div
                       aria-hidden="true"
                       className="absolute pointer-events-none z-10"
                       style={{
-                        left: `${Math.max(0, screenLeft - 1)}px`,
-                        top: `${Math.max(0, screenTop - 1)}px`,
-                        width: `${screenWidth + 2}px`,
-                        height: `${screenHeight + 2}px`,
+                        left: `${Math.max(0, origBox.screenLeft - 1)}px`,
+                        top: `${Math.max(0, origBox.screenTop - 1)}px`,
+                        width: `${origBox.screenWidth + 3}px`,
+                        height: `${origBox.screenHeight + 2}px`,
                         backgroundColor: eraseBgColor,
                       }}
                     />
@@ -1081,7 +1118,7 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
                       setEditingNativeTextId(nt.id);
                       if (nt.color) onColorChange?.(nt.color);
                     }}
-                    className="absolute z-20 hover:ring-1 hover:ring-emerald-500 cursor-pointer rounded px-0.5 flex items-start justify-between group transition-shadow"
+                    className="absolute z-20 hover:ring-1 hover:ring-emerald-500 cursor-pointer rounded flex items-start justify-between group transition-shadow"
                     style={{
                       left: `${screenLeft}px`,
                       top: `${screenTop}px`,
@@ -1094,9 +1131,9 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
                     title="Texto editado. Haz clic para volver a editar"
                   >
                     <span
-                      className="leading-[1.18] whitespace-pre-wrap break-words min-w-0 flex-1"
+                      className="leading-[1.15] whitespace-pre-wrap break-words min-w-0 flex-1"
                       style={{
-                        fontSize: `${Math.round((nt.fontSize || 12) * scale)}px`,
+                        fontSize: `${((nt.fontSize || 12) * scale).toFixed(2)}px`,
                         fontFamily: getFontCssFamily(nt.fontFamily),
                         fontWeight: nt.isBold ? 'bold' : 'normal',
                         fontStyle: nt.isItalic ? 'italic' : 'normal',
@@ -1124,10 +1161,10 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
                     }}
                     className="absolute z-20 cursor-text rounded border border-transparent hover:border-emerald-500 hover:bg-emerald-500/10 transition-colors"
                     style={{
-                      left: `${screenLeft}px`,
-                      top: `${screenTop}px`,
-                      width: `${screenWidth}px`,
-                      height: `${screenHeight}px`,
+                      left: `${origBox.screenLeft}px`,
+                      top: `${origBox.screenTop}px`,
+                      width: `${origBox.screenWidth}px`,
+                      height: `${origBox.screenHeight}px`,
                     }}
                     title={`Editar: "${nt.currentText}"`}
                   />

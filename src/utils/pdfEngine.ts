@@ -133,7 +133,7 @@ function sampleTextAndBgColors(
   pdfY: number,
   pdfWidth: number,
   fontSize: number
-): { textColor: string; bgColor: string } {
+): { textColor: string; bgColor: string; hasVisibleInk: boolean } {
   const data = imgData.data;
   const left = Math.max(0, Math.floor(pdfX * scale));
   const right = Math.min(canvasW - 1, Math.ceil((pdfX + Math.max(6, pdfWidth)) * scale));
@@ -206,6 +206,7 @@ function sampleTextAndBgColors(
     return {
       textColor: luma < 128 ? '#ffffff' : '#000000',
       bgColor,
+      hasVisibleInk: false,
     };
   }
 
@@ -220,6 +221,7 @@ function sampleTextAndBgColors(
   return {
     textColor: rgbToHexStr(tR, tG, tB),
     bgColor,
+    hasVisibleInk: true,
   };
 }
 
@@ -298,7 +300,20 @@ export async function extractPageNativeTexts(
       return a.pdfX - b.pdfX;
     });
 
+    // Deduplicate simulated-bold / exact duplicate runs drawn at virtually identical coordinates
+    const dedupedRuns: RawRun[] = [];
+    for (const run of rawRuns) {
+      const isDuplicate = dedupedRuns.some(
+        (prev) =>
+          prev.str.trim() === run.str.trim() &&
+          Math.abs(prev.pdfX - run.pdfX) <= 1.2 &&
+          Math.abs(prev.pdfY - run.pdfY) <= 1.2
+      );
+      if (!isDuplicate) dedupedRuns.push(run);
+    }
+
     const lines: EditablePdfText[] = [];
+    const lineInkVisibility: boolean[] = [];
     let currentGroup: RawRun[] = [];
 
     const flushGroup = () => {
@@ -346,8 +361,9 @@ export async function extractPageNativeTexts(
               lineWidth,
               first.fontSize
             )
-          : { textColor: '#000000', bgColor: '#ffffff' };
+          : { textColor: '#000000', bgColor: '#ffffff', hasVisibleInk: true };
 
+        lineInkVisibility.push(sampled.hasVisibleInk);
         lines.push({
           id: `native-${pageNumber}-${lines.length}-${Math.round(first.pdfX)}-${Math.round(first.pdfY)}`,
           pageNumber,
@@ -374,7 +390,7 @@ export async function extractPageNativeTexts(
       currentGroup = [];
     };
 
-    for (const run of rawRuns) {
+    for (const run of dedupedRuns) {
       if (currentGroup.length === 0) {
         currentGroup.push(run);
       } else {
@@ -392,7 +408,23 @@ export async function extractPageNativeTexts(
     }
     flushGroup();
 
-    return lines;
+    // Remove hidden original lines that are completely covered by an opaque patch AND overlapped by a visible replacement line
+    const visibleLines = lines.filter((line, idx) => {
+      if (lineInkVisibility[idx]) return true;
+      const overlappedByVisible = lines.some((other, oIdx) => {
+        if (oIdx === idx || !lineInkVisibility[oIdx]) return false;
+        const yClose = Math.abs(other.pdfY - line.pdfY) <= Math.max(line.fontSize, other.fontSize) * 1.15;
+        if (!yClose) return false;
+        const overlapX =
+          Math.min(line.pdfX + line.pdfWidth, other.pdfX + other.pdfWidth) -
+          Math.max(line.pdfX, other.pdfX);
+        const minW = Math.max(4, Math.min(line.pdfWidth, other.pdfWidth));
+        return overlapX >= minW * 0.35;
+      });
+      return !overlappedByVisible;
+    });
+
+    return visibleLines;
   } catch (err) {
     console.error('Error extrayendo texto nativo editable:', err);
     return [];
@@ -1468,150 +1500,163 @@ export async function exportEditedPdf(
       nativeTexts: [],
     };
 
-    // 0. Handle In-Place Native Text Edits with exact baseline matching
+    // 0. Handle In-Place Native Text Edits in TWO PASSES:
+    //    Pass 1: Erase ALL original text footprints first so no erase patch can ever clip another line's grown/wrapped text.
+    //    Pass 2: Draw ALL replacement texts cleanly on top in exact baseline position.
     if (ann.nativeTexts && ann.nativeTexts.length > 0) {
-      for (const nt of ann.nativeTexts) {
-        if (nt.isModified || nt.isDeleted) {
-          const textFont = getFont(nt.fontFamily, nt.isBold, nt.isItalic);
-          const fontRgb = hexToRgb(nt.color || '#000000');
+      const editedEntries = ann.nativeTexts.filter((nt) => nt.isModified || nt.isDeleted);
 
-          const rightMargin = Math.min(20, pWidth * 0.03);
-          const bottomMargin = 10;
-          const availableWidth = Math.max(24, pWidth - nt.pdfX - rightMargin);
+      // PASS 1: Erase strictly the original glyph footprint for every modified/deleted line
+      for (const nt of editedEntries) {
+        const textFont = getFont(nt.fontFamily, nt.isBold, nt.isItalic);
+        const hasOpaqueMask = Boolean(
+          nt.maskBackground && nt.bgColor && nt.bgColor !== 'transparent' && nt.bgColor !== 'none'
+        );
+        const eraseColorHex = hasOpaqueMask
+          ? nt.bgColor!
+          : nt.detectedBgColor || '#ffffff';
+        const eraseRgb = hexToRgb(eraseColorHex);
 
-          // Erase ONLY the original text footprint using its real sampled background color
-          // so the old smaller text never ghosts behind resized/edited text, while keeping the new text transparent!
-          const hasOpaqueMask = Boolean(
-            nt.maskBackground && nt.bgColor && nt.bgColor !== 'transparent' && nt.bgColor !== 'none'
+        const origText = nt.originalText || '';
+        const origHasDescenders = /[gpyqjç,;()[\]{}]/i.test(origText);
+        const origFontSize = nt.originalFontSize ?? nt.fontSize;
+
+        // Generous vertical envelope on the ORIGINAL glyph box so accents (Á É Ó Ñ) and descenders (g p y q j) never ghost
+        const origCapHeight = origFontSize * 0.92;
+        const origDescender = origHasDescenders ? origFontSize * 0.30 : origFontSize * 0.14;
+        const origSafe = origText.trim() || 'A';
+        const origTextWidth = canUseWinAnsi(origSafe)
+          ? textFont.widthOfTextAtSize(origSafe, origFontSize)
+          : Math.max(12, origSafe.length * origFontSize * 0.65);
+
+        const eraseX = Math.max(0, nt.pdfX - 1);
+        const eraseWidth = Math.min(
+          Math.max(8, pWidth - eraseX),
+          Math.max(nt.pdfWidth || 0, origTextWidth) + 2.5
+        );
+
+        copiedPage.drawRectangle({
+          x: eraseX,
+          y: Math.max(0, nt.pdfY - origDescender),
+          width: eraseWidth,
+          height: origCapHeight + origDescender,
+          color: rgb(eraseRgb.r, eraseRgb.g, eraseRgb.b),
+        });
+      }
+
+      // PASS 2: Draw updated text wrapped strictly inside page width
+      for (const nt of editedEntries) {
+        if (nt.isDeleted || !nt.currentText.trim()) continue;
+
+        const textFont = getFont(nt.fontFamily, nt.isBold, nt.isItalic);
+        const fontRgb = hexToRgb(nt.color || '#000000');
+
+        const rightMargin = Math.min(20, pWidth * 0.03);
+        const bottomMargin = 10;
+        const availableWidth = Math.max(24, pWidth - nt.pdfX - rightMargin);
+
+        const hasOpaqueMask = Boolean(
+          nt.maskBackground && nt.bgColor && nt.bgColor !== 'transparent' && nt.bgColor !== 'none'
+        );
+        const maskRgb = hasOpaqueMask ? hexToRgb(nt.bgColor!) : fontRgb;
+        const hasDescenders = /[gpyqjç,;]/i.test(nt.currentText);
+        const isWinAnsiSafe = canUseWinAnsi(nt.currentText);
+
+        if (isWinAnsiSafe) {
+          let effectiveSize = nt.fontSize;
+          let wrappedLines = wrapTextToWidth(
+            nt.currentText,
+            availableWidth,
+            (s) => textFont.widthOfTextAtSize(s, effectiveSize)
           );
-          const eraseColorHex = hasOpaqueMask
-            ? nt.bgColor!
-            : nt.detectedBgColor || '#ffffff';
-          const eraseRgb = hexToRgb(eraseColorHex);
-          const maskRgb = hasOpaqueMask ? hexToRgb(nt.bgColor!) : eraseRgb;
+          let lineHeight = effectiveSize * 1.18;
 
-          const textToCheck = (nt.currentText || '') + (nt.originalText || '');
-          const hasDescenders = /[gpyqjç,;]/i.test(textToCheck);
-          const origFontSize = nt.originalFontSize ?? nt.fontSize;
+          // Ensure wrapped multi-line block does not run off the bottom of the page
+          while (
+            effectiveSize > 6 &&
+            nt.pdfY - (wrappedLines.length - 1) * lineHeight < bottomMargin
+          ) {
+            effectiveSize = Math.max(6, Number((effectiveSize - 0.5).toFixed(1)));
+            lineHeight = effectiveSize * 1.18;
+            wrappedLines = wrapTextToWidth(
+              nt.currentText,
+              availableWidth,
+              (s) => textFont.widthOfTextAtSize(s, effectiveSize)
+            );
+          }
 
-          // Tight patch strictly covering the original text glyphs (does NOT cover newly grown lines or borders)
-          const origCapHeight = origFontSize * 0.78;
-          const origDescender = hasDescenders ? origFontSize * 0.22 : origFontSize * 0.1;
-          const origSafe = nt.originalText.trim() || 'A';
-          const origTextWidth = canUseWinAnsi(origSafe)
-            ? textFont.widthOfTextAtSize(origSafe, origFontSize)
-            : Math.max(12, origSafe.length * origFontSize * 0.65);
+          const capH = effectiveSize * 0.72;
+          const descH = hasDescenders ? effectiveSize * 0.15 : effectiveSize * 0.04;
 
-          copiedPage.drawRectangle({
-            x: Math.max(0, nt.pdfX - 0.5),
-            y: Math.max(0, nt.pdfY - origDescender),
-            width: Math.min(availableWidth, Math.max(nt.pdfWidth || 0, origTextWidth) + 1.5),
-            height: origCapHeight + origDescender,
-            color: rgb(eraseRgb.r, eraseRgb.g, eraseRgb.b),
-          });
-
-          // Write updated text wrapped strictly inside page width (and shrinking gracefully if hitting bottom margin)
-          if (!nt.isDeleted && nt.currentText.trim()) {
-            const isWinAnsiSafe = canUseWinAnsi(nt.currentText);
-
-            if (isWinAnsiSafe) {
-              let effectiveSize = nt.fontSize;
-              let wrappedLines = wrapTextToWidth(
-                nt.currentText,
-                availableWidth,
-                (s) => textFont.widthOfTextAtSize(s, effectiveSize)
-              );
-              let lineHeight = effectiveSize * 1.18;
-
-              // Ensure wrapped multi-line block does not run off the bottom of the page
-              while (
-                effectiveSize > 6 &&
-                nt.pdfY - (wrappedLines.length - 1) * lineHeight < bottomMargin
-              ) {
-                effectiveSize = Math.max(6, Number((effectiveSize - 0.5).toFixed(1)));
-                lineHeight = effectiveSize * 1.18;
-                wrappedLines = wrapTextToWidth(
-                  nt.currentText,
-                  availableWidth,
-                  (s) => textFont.widthOfTextAtSize(s, effectiveSize)
-                );
-              }
-
-              const capH = effectiveSize * 0.72;
-              const descH = hasDescenders ? effectiveSize * 0.15 : effectiveSize * 0.04;
-
-              // Cover every wrapped line cleanly so text doesn't collide with underlying text
-              wrappedLines.forEach((line, idx) => {
-                const lineY = nt.pdfY - idx * lineHeight;
-                if (lineY < 2) return;
-                const lineW = Math.min(
-                  availableWidth,
-                  textFont.widthOfTextAtSize(line || ' ', effectiveSize)
-                );
-                if (hasOpaqueMask) {
-                  copiedPage.drawRectangle({
-                    x: nt.pdfX,
-                    y: Math.max(0, lineY - descH),
-                    width: lineW,
-                    height: capH + descH,
-                    color: rgb(maskRgb.r, maskRgb.g, maskRgb.b),
-                  });
-                }
-                copiedPage.drawText(line, {
-                  x: nt.pdfX,
-                  y: lineY,
-                  size: effectiveSize,
-                  font: textFont,
-                  color: rgb(fontRgb.r, fontRgb.g, fontRgb.b),
-                });
-                if (nt.isUnderline) {
-                  copiedPage.drawLine({
-                    start: { x: nt.pdfX, y: lineY - 1.5 },
-                    end: { x: nt.pdfX + lineW, y: lineY - 1.5 },
-                    thickness: Math.max(0.75, effectiveSize * 0.06),
-                    color: rgb(fontRgb.r, fontRgb.g, fontRgb.b),
-                  });
-                }
-              });
-            } else {
-              const rendered = renderUnicodeTextToPng(
-                nt.currentText,
-                nt.fontSize,
-                nt.color || '#000000',
-                nt.fontFamily,
-                nt.isBold,
-                nt.isItalic,
-                availableWidth
-              );
-              const png = await outDoc.embedPng(rendered.dataUrl);
-              const drawY = Math.max(
-                bottomMargin,
-                nt.pdfY + nt.fontSize - rendered.heightPt
-              );
-              if (hasOpaqueMask) {
-                copiedPage.drawRectangle({
-                  x: nt.pdfX,
-                  y: Math.max(0, drawY - 1),
-                  width: Math.min(availableWidth, rendered.widthPt),
-                  height: rendered.heightPt + 1,
-                  color: rgb(maskRgb.r, maskRgb.g, maskRgb.b),
-                });
-              }
-              copiedPage.drawImage(png, {
+          wrappedLines.forEach((line, idx) => {
+            const lineY = nt.pdfY - idx * lineHeight;
+            if (lineY < 2) return;
+            const lineW = Math.min(
+              availableWidth,
+              textFont.widthOfTextAtSize(line || ' ', effectiveSize)
+            );
+            if (hasOpaqueMask) {
+              copiedPage.drawRectangle({
                 x: nt.pdfX,
-                y: drawY,
-                width: Math.min(availableWidth, rendered.widthPt),
-                height: rendered.heightPt,
+                y: Math.max(0, lineY - descH),
+                width: lineW,
+                height: capH + descH,
+                color: rgb(maskRgb.r, maskRgb.g, maskRgb.b),
               });
-              if (nt.isUnderline) {
-                copiedPage.drawLine({
-                  start: { x: nt.pdfX, y: drawY },
-                  end: { x: nt.pdfX + Math.min(availableWidth, rendered.widthPt), y: drawY },
-                  thickness: Math.max(0.75, nt.fontSize * 0.06),
-                  color: rgb(fontRgb.r, fontRgb.g, fontRgb.b),
-                });
-              }
             }
+            copiedPage.drawText(line, {
+              x: nt.pdfX,
+              y: lineY,
+              size: effectiveSize,
+              font: textFont,
+              color: rgb(fontRgb.r, fontRgb.g, fontRgb.b),
+            });
+            if (nt.isUnderline) {
+              copiedPage.drawLine({
+                start: { x: nt.pdfX, y: lineY - 1.5 },
+                end: { x: nt.pdfX + lineW, y: lineY - 1.5 },
+                thickness: Math.max(0.75, effectiveSize * 0.06),
+                color: rgb(fontRgb.r, fontRgb.g, fontRgb.b),
+              });
+            }
+          });
+        } else {
+          const rendered = renderUnicodeTextToPng(
+            nt.currentText,
+            nt.fontSize,
+            nt.color || '#000000',
+            nt.fontFamily,
+            nt.isBold,
+            nt.isItalic,
+            availableWidth
+          );
+          const png = await outDoc.embedPng(rendered.dataUrl);
+          const drawY = Math.max(
+            bottomMargin,
+            nt.pdfY + nt.fontSize - rendered.heightPt
+          );
+          if (hasOpaqueMask) {
+            copiedPage.drawRectangle({
+              x: nt.pdfX,
+              y: Math.max(0, drawY - 1),
+              width: Math.min(availableWidth, rendered.widthPt),
+              height: rendered.heightPt + 1,
+              color: rgb(maskRgb.r, maskRgb.g, maskRgb.b),
+            });
+          }
+          copiedPage.drawImage(png, {
+            x: nt.pdfX,
+            y: drawY,
+            width: Math.min(availableWidth, rendered.widthPt),
+            height: rendered.heightPt,
+          });
+          if (nt.isUnderline) {
+            copiedPage.drawLine({
+              start: { x: nt.pdfX, y: drawY },
+              end: { x: nt.pdfX + Math.min(availableWidth, rendered.widthPt), y: drawY },
+              thickness: Math.max(0.75, nt.fontSize * 0.06),
+              color: rgb(fontRgb.r, fontRgb.g, fontRgb.b),
+            });
           }
         }
       }
