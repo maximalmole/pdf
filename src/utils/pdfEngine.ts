@@ -208,8 +208,8 @@ export async function extractPageNativeTexts(
           isItalic,
           isUnderline: false,
           color: '#000000',
-          bgColor: '#ffffff',
-          maskBackground: true,
+          bgColor: 'transparent',
+          maskBackground: false,
           isModified: false,
         });
       }
@@ -1321,31 +1321,34 @@ export async function exportEditedPdf(
           const bottomMargin = 10;
           const availableWidth = Math.max(24, pWidth - nt.pdfX - rightMargin);
 
-          // Erase the original text with a matching clean background rectangle
-          // Use exact typographic bounds so we NEVER cut table lines or cell borders!
-          const maskRgb = (nt.bgColor && nt.bgColor !== 'transparent' && nt.bgColor !== 'none')
-            ? hexToRgb(nt.bgColor)
-            : { r: 1, g: 1, b: 1 };
+          // Keep background transparent by default so themes, images, borders, and manga art remain untouched.
+          // Only draw a covering rectangle when the user explicitly chose an opaque background color or deleted the text.
+          const hasOpaqueMask = Boolean(
+            nt.maskBackground && nt.bgColor && nt.bgColor !== 'transparent' && nt.bgColor !== 'none'
+          );
+          const shouldEraseOriginal = hasOpaqueMask || Boolean(nt.isDeleted);
+          const maskRgb = hasOpaqueMask ? hexToRgb(nt.bgColor!) : { r: 1, g: 1, b: 1 };
 
           const textToCheck = (nt.currentText || '') + (nt.originalText || '');
           const hasDescenders = /[gpyqjç,;]/i.test(textToCheck);
           const origFontSize = nt.originalFontSize ?? nt.fontSize;
 
-          // Cap height covers the original glyphs without reaching table borders above
-          const origCapHeight = origFontSize * 0.72;
-          const origDescender = hasDescenders ? origFontSize * 0.15 : origFontSize * 0.02;
-          const origSafe = nt.originalText.trim() || 'A';
-          const origTextWidth = canUseWinAnsi(origSafe)
-            ? textFont.widthOfTextAtSize(origSafe, origFontSize)
-            : Math.max(12, origSafe.length * origFontSize * 0.65);
+          if (shouldEraseOriginal) {
+            const origCapHeight = origFontSize * 0.72;
+            const origDescender = hasDescenders ? origFontSize * 0.15 : origFontSize * 0.02;
+            const origSafe = nt.originalText.trim() || 'A';
+            const origTextWidth = canUseWinAnsi(origSafe)
+              ? textFont.widthOfTextAtSize(origSafe, origFontSize)
+              : Math.max(12, origSafe.length * origFontSize * 0.65);
 
-          copiedPage.drawRectangle({
-            x: nt.pdfX,
-            y: Math.max(0, nt.pdfY - origDescender),
-            width: Math.min(availableWidth, Math.max(nt.pdfWidth || 0, origTextWidth)),
-            height: origCapHeight + origDescender,
-            color: rgb(maskRgb.r, maskRgb.g, maskRgb.b),
-          });
+            copiedPage.drawRectangle({
+              x: nt.pdfX,
+              y: Math.max(0, nt.pdfY - origDescender),
+              width: Math.min(availableWidth, Math.max(nt.pdfWidth || 0, origTextWidth)),
+              height: origCapHeight + origDescender,
+              color: rgb(maskRgb.r, maskRgb.g, maskRgb.b),
+            });
+          }
 
           // Write updated text wrapped strictly inside page width (and shrinking gracefully if hitting bottom margin)
           if (!nt.isDeleted && nt.currentText.trim()) {
@@ -1385,13 +1388,15 @@ export async function exportEditedPdf(
                   availableWidth,
                   textFont.widthOfTextAtSize(line || ' ', effectiveSize)
                 );
-                copiedPage.drawRectangle({
-                  x: nt.pdfX,
-                  y: Math.max(0, lineY - descH),
-                  width: lineW,
-                  height: capH + descH,
-                  color: rgb(maskRgb.r, maskRgb.g, maskRgb.b),
-                });
+                if (hasOpaqueMask) {
+                  copiedPage.drawRectangle({
+                    x: nt.pdfX,
+                    y: Math.max(0, lineY - descH),
+                    width: lineW,
+                    height: capH + descH,
+                    color: rgb(maskRgb.r, maskRgb.g, maskRgb.b),
+                  });
+                }
                 copiedPage.drawText(line, {
                   x: nt.pdfX,
                   y: lineY,
@@ -1423,13 +1428,15 @@ export async function exportEditedPdf(
                 bottomMargin,
                 nt.pdfY + nt.fontSize - rendered.heightPt
               );
-              copiedPage.drawRectangle({
-                x: nt.pdfX,
-                y: Math.max(0, drawY - 1),
-                width: Math.min(availableWidth, rendered.widthPt),
-                height: rendered.heightPt + 1,
-                color: rgb(maskRgb.r, maskRgb.g, maskRgb.b),
-              });
+              if (hasOpaqueMask) {
+                copiedPage.drawRectangle({
+                  x: nt.pdfX,
+                  y: Math.max(0, drawY - 1),
+                  width: Math.min(availableWidth, rendered.widthPt),
+                  height: rendered.heightPt + 1,
+                  color: rgb(maskRgb.r, maskRgb.g, maskRgb.b),
+                });
+              }
               copiedPage.drawImage(png, {
                 x: nt.pdfX,
                 y: drawY,

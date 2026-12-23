@@ -821,7 +821,10 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
               const rightMarginPx = Math.min(20, pageWidth * 0.03) * scale;
               const maxAvailableWidth = Math.max(32, canvasDimensions.width - screenLeft - rightMarginPx);
               if (isEditing) {
-                const maskBgColor = nt.bgColor && nt.bgColor !== 'transparent' ? nt.bgColor : '#ffffff';
+                const hasOpaqueBg = Boolean(
+                  nt.maskBackground && nt.bgColor && nt.bgColor !== 'transparent' && nt.bgColor !== 'none'
+                );
+                const maskBgColor = hasOpaqueBg ? nt.bgColor! : 'transparent';
                 const desiredWidth = Math.max(screenWidth, (nt.currentText.length + 1) * (nt.fontSize || 12) * scale * 0.58);
                 const clampedWidth = Math.min(maxAvailableWidth, desiredWidth);
                 return (
@@ -946,15 +949,32 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
                         />
                       </div>
 
-                      {/* Background / Covering color selector */}
-                      <div className="flex items-center gap-1 bg-slate-800 border border-slate-700 rounded px-1 py-0.5" title="Color para tapar el texto original del PDF">
+                      {/* Background / Covering color selector (transparent by default) */}
+                      <div className="flex items-center gap-1 bg-slate-800 border border-slate-700 rounded px-1 py-0.5" title="Fondo transparente por defecto. Elige un color solo si deseas tapar el fondo original.">
                         <span className="text-[10px] text-slate-400">Fondo:</span>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            updateNativeTextProps(nt.id, {
+                              bgColor: hasOpaqueBg ? 'transparent' : '#ffffff',
+                              maskBackground: !hasOpaqueBg,
+                            })
+                          }
+                          className={`px-1 py-0.2 rounded text-[9px] font-medium transition-colors ${
+                            !hasOpaqueBg
+                              ? 'bg-emerald-600 text-white'
+                              : 'bg-slate-700 text-slate-300 hover:text-white'
+                          }`}
+                          title={hasOpaqueBg ? 'Cambiar a fondo transparente' : 'Fondo transparente activo (clic para poner fondo blanco)'}
+                        >
+                          Transp.
+                        </button>
                         <input
                           type="color"
-                          value={maskBgColor.startsWith('#') && maskBgColor.length === 7 ? maskBgColor : '#ffffff'}
+                          value={hasOpaqueBg && maskBgColor.startsWith('#') && maskBgColor.length === 7 ? maskBgColor : '#ffffff'}
                           onChange={(e) => updateNativeTextProps(nt.id, { bgColor: e.target.value, maskBackground: true })}
                           className="w-4 h-4 rounded-xs cursor-pointer bg-transparent border-0"
-                          title="Cambiar color del recuadro de fondo (Blanco o color del papel)"
+                          title="Elegir un color sólido opcional para el fondo"
                         />
                       </div>
 
@@ -1009,9 +1029,12 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
                 );
               }
 
-              // Modified text run: cleanly covers original text and wraps strictly within the page width
+              // Modified text run: transparent by default so themes, images, and manga art stay intact
               if (isModified) {
-                const maskBgColor = nt.bgColor && nt.bgColor !== 'transparent' ? nt.bgColor : '#ffffff';
+                const hasOpaqueBg = Boolean(
+                  nt.maskBackground && nt.bgColor && nt.bgColor !== 'transparent' && nt.bgColor !== 'none'
+                );
+                const maskBgColor = hasOpaqueBg ? nt.bgColor! : 'transparent';
                 const desiredWidth = Math.max(screenWidth, nt.currentText.length * (nt.fontSize || 12) * scale * 0.58);
                 const fitsSingleLine = desiredWidth <= maxAvailableWidth;
                 return (
