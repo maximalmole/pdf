@@ -23,7 +23,9 @@ export type ToolsTab =
   | 'organize'
   | 'extract_text'
   | 'metadata'
-  | 'manga_translate';
+  | 'manga_translate'
+  | 'xml_to_pdf'
+  | 'ebook_comic';
 
 export type WatermarkPosition = 'diagonal' | 'center' | 'top' | 'bottom' | 'tile';
 

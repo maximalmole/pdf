@@ -29,8 +29,12 @@ import {
   RotateCcw,
   ShieldAlert,
   BookOpen,
+  FileCode,
+  BookMarked,
 } from 'lucide-react';
 import { MangaTranslatorPanel } from './MangaTranslatorPanel';
+import { XmlToPdfPanel } from './XmlToPdfPanel';
+import { EbookComicPanel } from './EbookComicPanel';
 import type {
   ToolsTab,
   DocumentPage,
@@ -900,9 +904,15 @@ export const ToolsHubView: React.FC<ToolsHubViewProps> = ({
     { id: 'metadata', label: 'Metadatos', icon: <Info className="w-3.5 h-3.5" /> },
     { id: 'translate', label: 'Traducir PDF', icon: <Languages className="w-3.5 h-3.5" /> },
     { id: 'manga_translate', label: 'Traducir Manga', icon: <BookOpen className="w-3.5 h-3.5" /> },
+    { id: 'xml_to_pdf', label: 'XML a PDF', icon: <FileCode className="w-3.5 h-3.5" /> },
+    { id: 'ebook_comic', label: 'eBooks y Cómics', icon: <BookMarked className="w-3.5 h-3.5" /> },
   ];
 
-  const needsSourcePdf = activeTab !== 'jpg_to_pdf' && activeTab !== 'manga_translate';
+  const needsSourcePdf =
+    activeTab !== 'jpg_to_pdf' &&
+    activeTab !== 'manga_translate' &&
+    activeTab !== 'xml_to_pdf' &&
+    activeTab !== 'ebook_comic';
   const showSharedPageSelector =
     needsSourcePdf &&
     !!sourceBytes &&
@@ -2226,6 +2236,31 @@ export const ToolsHubView: React.FC<ToolsHubViewProps> = ({
               hasEditsOnCurrentDoc={hasEditsOnCurrentDoc}
               onExportCurrentDocumentBytes={onExportCurrentDocumentBytes}
               targetLanguages={TARGET_LANGUAGES}
+              onBusy={setBusyMessage}
+              onError={setErrorMsg}
+              onSuccess={setSuccessMsg}
+            />
+          )}
+
+          {/* TAB 12: XML TO PDF */}
+          {activeTab === 'xml_to_pdf' && (
+            <XmlToPdfPanel
+              onOpenInEditor={onOpenInEditor}
+              onBusy={setBusyMessage}
+              onError={setErrorMsg}
+              onSuccess={setSuccessMsg}
+            />
+          )}
+
+          {/* TAB 13: EBOOKS & COMICS */}
+          {activeTab === 'ebook_comic' && (
+            <EbookComicPanel
+              currentPdfBytes={currentPdfBytes}
+              currentDocumentName={currentDocumentName}
+              currentPageCount={currentPageCount}
+              hasEditsOnCurrentDoc={hasEditsOnCurrentDoc}
+              onExportCurrentDocumentBytes={onExportCurrentDocumentBytes}
+              onOpenInEditor={onOpenInEditor}
               onBusy={setBusyMessage}
               onError={setErrorMsg}
               onSuccess={setSuccessMsg}
