@@ -1,5 +1,15 @@
 import * as pdfjsLib from 'pdfjs-dist';
-import { PDFDocument, degrees, rgb, StandardFonts } from 'pdf-lib';
+import {
+  PDFDocument,
+  PDFName,
+  PDFArray,
+  PDFDict,
+  PDFRawStream,
+  decodePDFRawStream,
+  degrees,
+  rgb,
+  StandardFonts,
+} from 'pdf-lib';
 import PptxGenJS from 'pptxgenjs';
 import type {
   DocumentPage,
@@ -371,6 +381,7 @@ export async function extractPageNativeTexts(
           currentText: trimmed,
           pdfX: first.pdfX,
           pdfY: first.pdfY,
+          originalPdfY: first.pdfY,
           pdfWidth: lineWidth,
           pdfHeight: first.height || first.fontSize,
           fontSize: first.fontSize,
@@ -1377,8 +1388,600 @@ function wrapTextToWidth(
     }
     if (current) result.push(current);
   }
-
   return result.length > 0 ? result : [''];
+}
+
+let cachedMeasureCanvas: HTMLCanvasElement | null = null;
+
+function createCanvasTextMeasurer(
+  fontFamily: FontFamilyType | undefined,
+  fontSize: number,
+  isBold: boolean | undefined,
+  isItalic: boolean | undefined
+): (s: string) => number {
+  if (typeof document === 'undefined') {
+    return (s: string) => s.length * fontSize * 0.56;
+  }
+  if (!cachedMeasureCanvas) {
+    cachedMeasureCanvas = document.createElement('canvas');
+  }
+  const ctx = cachedMeasureCanvas.getContext('2d');
+  if (!ctx) {
+    return (s: string) => s.length * fontSize * 0.56;
+  }
+  const cssFamily =
+    fontFamily === 'TimesRoman'
+      ? '"Times New Roman", Times, Georgia, serif'
+      : fontFamily === 'Courier'
+        ? '"Courier New", Courier, monospace'
+        : 'Arial, Helvetica, sans-serif';
+  ctx.font = `${isItalic ? 'italic ' : ''}${isBold ? 'bold ' : ''}${fontSize}px ${cssFamily}`;
+  return (s: string) => ctx.measureText(s).width;
+}
+
+export interface ReflowResult {
+  items: EditablePdfText[];
+  autoFitted: boolean;
+  scaleFactor: number;
+}
+
+/**
+ * Reflows extracted page text blocks vertically and horizontally so:
+ * - Multi-column rows remain side-by-side without smashing into adjacent columns
+ * - Lines wrap strictly inside page margins / column gutters
+ * - No two rows ever overlap vertically when font sizes grow
+ * - Shrinking font sizes pulls rows smoothly back toward their original positions
+ * - If text would overflow the bottom of the page, sizes auto-scale gently so everything fits
+ */
+export function reflowPageNativeTexts(
+  lines: EditablePdfText[],
+  pageWidth: number,
+  pageHeight: number
+): ReflowResult {
+  if (lines.length === 0) {
+    return { items: [], autoFitted: false, scaleFactor: 1 };
+  }
+
+  const rightMargin = Math.min(20, pageWidth * 0.03);
+  const topMargin = 14;
+  const bottomMargin = 14;
+
+  const cloned = lines.map((l) => ({
+    ...l,
+    originalPdfY: l.originalPdfY ?? l.pdfY,
+    originalFontSize: l.originalFontSize ?? l.fontSize,
+  }));
+
+  interface RowGroup {
+    origY: number;
+    maxOrigFontSize: number;
+    items: EditablePdfText[];
+  }
+
+  const activeItems = cloned
+    .filter((l) => !l.isDeleted)
+    .sort((a, b) => {
+      const ay = a.originalPdfY ?? a.pdfY;
+      const by = b.originalPdfY ?? b.pdfY;
+      if (Math.abs(by - ay) > 2.5) return by - ay;
+      return a.pdfX - b.pdfX;
+    });
+
+  const rows: RowGroup[] = [];
+  for (const item of activeItems) {
+    const iy = item.originalPdfY ?? item.pdfY;
+    const iOrigSize = item.originalFontSize ?? item.fontSize ?? 11;
+    const existingRow = rows.find(
+      (r) => Math.abs(r.origY - iy) <= Math.max(iOrigSize, r.maxOrigFontSize) * 0.45
+    );
+    if (existingRow) {
+      existingRow.items.push(item);
+      existingRow.maxOrigFontSize = Math.max(existingRow.maxOrigFontSize, iOrigSize);
+    } else {
+      rows.push({
+        origY: iy,
+        maxOrigFontSize: iOrigSize,
+        items: [item],
+      });
+    }
+  }
+
+  rows.sort((a, b) => b.origY - a.origY);
+
+  // Precompute column max widths per row
+  const maxWidthById = new Map<string, number>();
+  for (const row of rows) {
+    row.items.sort((a, b) => a.pdfX - b.pdfX);
+    for (let i = 0; i < row.items.length; i++) {
+      const item = row.items[i];
+      const pageAvail = Math.max(24, pageWidth - item.pdfX - rightMargin);
+      let colAvail = pageAvail;
+      if (i < row.items.length - 1) {
+        const next = row.items[i + 1];
+        const distToNext = next.pdfX - item.pdfX;
+        if (distToNext > 28) {
+          colAvail = Math.min(pageAvail, Math.max(24, distToNext - 8));
+        }
+      }
+      maxWidthById.set(item.id, colAvail);
+    }
+  }
+
+  const runLayoutPass = (factor: number): { lowestY: number; positions: Map<string, { pdfY: number; fontSize: number; maxWidthPt: number }> } => {
+    const positions = new Map<string, { pdfY: number; fontSize: number; maxWidthPt: number }>();
+    let prevLastBaselineY = Infinity;
+    let prevMaxFont = 0;
+    let lowestY = Infinity;
+
+    for (let rIdx = 0; rIdx < rows.length; rIdx++) {
+      const row = rows[rIdx];
+      let rowMaxFont = 6;
+      const itemSizes = row.items.map((item) => {
+        const s = factor === 1 ? item.fontSize : Math.max(6, Number((item.fontSize * factor).toFixed(1)));
+        rowMaxFont = Math.max(rowMaxFont, s);
+        return s;
+      });
+
+      let rowY: number;
+      if (rIdx === 0) {
+        rowY = Math.min(pageHeight - topMargin - rowMaxFont * 0.85, row.origY);
+      } else {
+        const minGap = Math.max(prevMaxFont * 0.32 + rowMaxFont * 0.90 + 3, rowMaxFont * 1.24);
+        rowY = Math.min(row.origY, prevLastBaselineY - minGap);
+      }
+
+      let rowLowestBaseline = rowY;
+      for (let i = 0; i < row.items.length; i++) {
+        const item = row.items[i];
+        const size = itemSizes[i];
+        const maxW = maxWidthById.get(item.id) ?? Math.max(24, pageWidth - item.pdfX - rightMargin);
+        const measurer = createCanvasTextMeasurer(item.fontFamily, size, item.isBold, item.isItalic);
+        const wrapped = wrapTextToWidth(item.currentText || ' ', maxW, measurer);
+        const lineH = size * 1.18;
+        const lastBase = rowY - Math.max(0, wrapped.length - 1) * lineH;
+        const bottomEdge = lastBase - size * 0.22;
+        if (lastBase < rowLowestBaseline) rowLowestBaseline = lastBase;
+        if (bottomEdge < lowestY) lowestY = bottomEdge;
+
+        positions.set(item.id, { pdfY: rowY, fontSize: size, maxWidthPt: maxW });
+      }
+
+      prevLastBaselineY = rowLowestBaseline;
+      prevMaxFont = rowMaxFont;
+    }
+
+    return { lowestY, positions };
+  };
+
+  let scaleFactor = 1;
+  let pass = runLayoutPass(1);
+  let autoFitted = false;
+
+  // If enlarged/wrapped lines would overflow the bottom edge of the page, auto-scale smoothly until all fit
+  if (pass.lowestY < bottomMargin && rows.length > 0) {
+    let low = 0.4;
+    let high = 1.0;
+    let best = runLayoutPass(low);
+    let bestFactor = low;
+    for (let iter = 0; iter < 8; iter++) {
+      const mid = (low + high) / 2;
+      const trial = runLayoutPass(mid);
+      if (trial.lowestY >= bottomMargin) {
+        best = trial;
+        bestFactor = mid;
+        low = mid;
+      } else {
+        high = mid;
+      }
+    }
+    pass = best;
+    scaleFactor = Number(bestFactor.toFixed(3));
+    autoFitted = scaleFactor < 0.99;
+  }
+
+  const updated = cloned.map((item) => {
+    const pos = pass.positions.get(item.id);
+    if (!pos) return item;
+    const origSize = item.originalFontSize ?? item.fontSize;
+    return {
+      ...item,
+      pdfY: pos.pdfY,
+      fontSize: pos.fontSize,
+      maxWidthPt: pos.maxWidthPt,
+      isModified:
+        pos.fontSize !== origSize ||
+        item.currentText !== item.originalText ||
+        Math.abs(pos.pdfY - (item.originalPdfY ?? pos.pdfY)) > 0.2 ||
+        Boolean(item.isDeleted),
+    };
+  });
+
+  return { items: updated, autoFitted, scaleFactor };
+}
+
+function isPdfWhitespace(b: number): boolean {
+  return b === 0x00 || b === 0x09 || b === 0x0a || b === 0x0c || b === 0x0d || b === 0x20;
+}
+
+function isPdfDelimiter(b: number): boolean {
+  return (
+    b === 0x28 || // (
+    b === 0x29 || // )
+    b === 0x3c || // <
+    b === 0x3e || // >
+    b === 0x5b || // [
+    b === 0x5d || // ]
+    b === 0x7b || // {
+    b === 0x7d || // }
+    b === 0x2f || // /
+    b === 0x25 // %
+  );
+}
+
+/**
+ * Neutralizes PDF text-showing operators (Tj, TJ, ', ") inside BT...ET blocks
+ * while keeping ALL images, vector shapes, tables, colors, borders, and graphics state intact.
+ */
+function neutralizeTextOperatorsInContentBytes(bytes: Uint8Array): { bytes: Uint8Array; modified: boolean } {
+  const len = bytes.length;
+  interface ByteEdit {
+    start: number;
+    end: number;
+    rep: Uint8Array;
+  }
+  const edits: ByteEdit[] = [];
+  const emptyStr = new Uint8Array([0x28, 0x29]); // ()
+  const emptyArr = new Uint8Array([0x5b, 0x5d]); // []
+
+  let i = 0;
+  let inTextBlock = false;
+  let lastStringRange: { start: number; end: number } | null = null;
+  let lastArrayRange: { start: number; end: number } | null = null;
+
+  const skipLiteralString = (startIdx: number): number => {
+    let idx = startIdx + 1;
+    let depth = 1;
+    while (idx < len && depth > 0) {
+      const ch = bytes[idx];
+      if (ch === 0x5c) {
+        idx += 2; // skip escaped char
+        continue;
+      }
+      if (ch === 0x28) depth++;
+      else if (ch === 0x29) depth--;
+      idx++;
+    }
+    return idx;
+  };
+
+  const skipHexString = (startIdx: number): number => {
+    let idx = startIdx + 1;
+    while (idx < len && bytes[idx] !== 0x3e) idx++;
+    return idx < len ? idx + 1 : len;
+  };
+
+  const skipArray = (startIdx: number): number => {
+    let idx = startIdx + 1;
+    let depth = 1;
+    while (idx < len && depth > 0) {
+      const ch = bytes[idx];
+      if (ch === 0x28) idx = skipLiteralString(idx);
+      else if (ch === 0x3c) {
+        if (bytes[idx + 1] === 0x3c) idx += 2;
+        else idx = skipHexString(idx);
+      } else if (ch === 0x25) {
+        while (idx < len && bytes[idx] !== 0x0a && bytes[idx] !== 0x0d) idx++;
+      } else if (ch === 0x5b) {
+        depth++;
+        idx++;
+      } else if (ch === 0x5d) {
+        depth--;
+        idx++;
+      } else {
+        idx++;
+      }
+    }
+    return idx;
+  };
+
+  const readToken = (startIdx: number): { token: string; end: number } => {
+    let idx = startIdx;
+    while (idx < len && !isPdfWhitespace(bytes[idx]) && !isPdfDelimiter(bytes[idx])) {
+      idx++;
+    }
+    let s = '';
+    for (let k = startIdx; k < idx; k++) s += String.fromCharCode(bytes[k]);
+    return { token: s, end: idx };
+  };
+
+  while (i < len) {
+    const ch = bytes[i];
+    if (isPdfWhitespace(ch)) {
+      i++;
+      continue;
+    }
+    if (ch === 0x25) {
+      // Comment
+      while (i < len && bytes[i] !== 0x0a && bytes[i] !== 0x0d) i++;
+      continue;
+    }
+    if (ch === 0x28) {
+      const end = skipLiteralString(i);
+      if (inTextBlock) lastStringRange = { start: i, end };
+      i = end;
+      continue;
+    }
+    if (ch === 0x3c) {
+      if (bytes[i + 1] === 0x3c) {
+        i += 2;
+        continue;
+      }
+      const end = skipHexString(i);
+      if (inTextBlock) lastStringRange = { start: i, end };
+      i = end;
+      continue;
+    }
+    if (ch === 0x5b) {
+      const end = skipArray(i);
+      if (inTextBlock) lastArrayRange = { start: i, end };
+      i = end;
+      continue;
+    }
+    if (ch === 0x27) {
+      // Single-quote text-showing operator: (string) '
+      if (inTextBlock && lastStringRange) {
+        edits.push({ start: lastStringRange.start, end: lastStringRange.end, rep: emptyStr });
+        lastStringRange = null;
+      }
+      i++;
+      continue;
+    }
+    if (ch === 0x22) {
+      // Double-quote text-showing operator: aw ac (string) "
+      if (inTextBlock && lastStringRange) {
+        edits.push({ start: lastStringRange.start, end: lastStringRange.end, rep: emptyStr });
+        lastStringRange = null;
+      }
+      i++;
+      continue;
+    }
+    if (isPdfDelimiter(ch)) {
+      i++;
+      continue;
+    }
+
+    const { token, end } = readToken(i);
+    if (token === 'BI') {
+      // Inline image: skip until ID <whitespace> <binary> <whitespace> EI <ws/delim>
+      let p = end;
+      while (p < len - 2) {
+        if (
+          bytes[p] === 0x49 &&
+          bytes[p + 1] === 0x44 &&
+          (p === 0 || isPdfWhitespace(bytes[p - 1]) || isPdfDelimiter(bytes[p - 1])) &&
+          (isPdfWhitespace(bytes[p + 2]) || isPdfDelimiter(bytes[p + 2]))
+        ) {
+          p += 3;
+          break;
+        }
+        p++;
+      }
+      while (p < len - 2) {
+        if (
+          isPdfWhitespace(bytes[p]) &&
+          bytes[p + 1] === 0x45 &&
+          bytes[p + 2] === 0x49 &&
+          (p + 3 >= len || isPdfWhitespace(bytes[p + 3]) || isPdfDelimiter(bytes[p + 3]))
+        ) {
+          p += 3;
+          break;
+        }
+        p++;
+      }
+      i = p;
+      continue;
+    }
+
+    if (token === 'BT') {
+      inTextBlock = true;
+      lastStringRange = null;
+      lastArrayRange = null;
+    } else if (token === 'ET') {
+      inTextBlock = false;
+      lastStringRange = null;
+      lastArrayRange = null;
+    } else if (inTextBlock) {
+      if (token === 'Tj' && lastStringRange) {
+        edits.push({ start: lastStringRange.start, end: lastStringRange.end, rep: emptyStr });
+        lastStringRange = null;
+      } else if (token === 'TJ' && lastArrayRange) {
+        edits.push({ start: lastArrayRange.start, end: lastArrayRange.end, rep: emptyArr });
+        lastArrayRange = null;
+      }
+    }
+    i = end;
+  }
+
+  if (edits.length === 0) {
+    return { bytes, modified: false };
+  }
+
+  // Sort & rebuild in one pass
+  edits.sort((a, b) => a.start - b.start);
+  let totalDelta = 0;
+  for (const e of edits) totalDelta += e.rep.length - (e.end - e.start);
+  const out = new Uint8Array(Math.max(0, len + totalDelta));
+  let srcPos = 0;
+  let dstPos = 0;
+  for (const e of edits) {
+    if (e.start < srcPos) continue;
+    out.set(bytes.subarray(srcPos, e.start), dstPos);
+    dstPos += e.start - srcPos;
+    out.set(e.rep, dstPos);
+    dstPos += e.rep.length;
+    srcPos = e.end;
+  }
+  out.set(bytes.subarray(srcPos, len), dstPos);
+  dstPos += len - srcPos;
+  return { bytes: dstPos === out.length ? out : out.subarray(0, dstPos), modified: true };
+}
+
+function concatByteChunks(chunks: Uint8Array[]): Uint8Array {
+  let total = 0;
+  for (let i = 0; i < chunks.length; i++) {
+    total += chunks[i].length + (i > 0 ? 1 : 0);
+  }
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (let i = 0; i < chunks.length; i++) {
+    if (i > 0) out[offset++] = 0x0a; // newline separator
+    out.set(chunks[i], offset);
+    offset += chunks[i].length;
+  }
+  return out;
+}
+
+function decodeStreamObjectToBytes(obj: unknown): Uint8Array | null {
+  if (!(obj instanceof PDFRawStream)) return null;
+  try {
+    return decodePDFRawStream(obj).decode();
+  } catch {
+    return null;
+  }
+}
+
+function stripTextFromResourcesXObjects(
+  doc: PDFDocument,
+  resources: PDFDict | undefined,
+  depth: number
+): boolean {
+  if (!resources || depth > 5) return false;
+  const xObjEntry = resources.get(PDFName.of('XObject'));
+  if (!xObjEntry) return false;
+  const xObjDict = doc.context.lookupMaybe(xObjEntry, PDFDict);
+  if (!xObjDict) return false;
+
+  let anyModified = false;
+  // Clone the XObject dictionary so modifying a Form XObject for one page never corrupts another unstripped page
+  const clonedXObjDict = xObjDict.clone(doc.context);
+
+  for (const key of xObjDict.keys()) {
+    const val = xObjDict.get(key);
+    const looked = doc.context.lookup(val);
+    if (!(looked instanceof PDFRawStream)) continue;
+    const subtype = looked.dict.get(PDFName.of('Subtype'));
+    if (!(subtype instanceof PDFName) || subtype.asString() !== '/Form') continue;
+
+    const rawBytes = decodeStreamObjectToBytes(looked);
+    if (!rawBytes) continue;
+
+    const res = neutralizeTextOperatorsInContentBytes(rawBytes);
+    const subResEntry = looked.dict.get(PDFName.of('Resources'));
+    const subResDict = subResEntry ? doc.context.lookupMaybe(subResEntry, PDFDict) : undefined;
+    const clonedSubRes = subResDict ? subResDict.clone(doc.context) : undefined;
+    const subModified = clonedSubRes
+      ? stripTextFromResourcesXObjects(doc, clonedSubRes, depth + 1)
+      : false;
+
+    if (res.modified || subModified) {
+      const nextDict: Record<string, any> = {};
+      for (const dk of looked.dict.keys()) {
+        const name = dk.asString();
+        if (name === '/Filter' || name === '/DecodeParms' || name === '/Length') continue;
+        nextDict[name.slice(1)] = looked.dict.get(dk);
+      }
+      if (clonedSubRes) {
+        nextDict.Resources = clonedSubRes;
+      }
+      const newFormStream = doc.context.flateStream(res.bytes, nextDict);
+      const newRef = doc.context.register(newFormStream);
+      clonedXObjDict.set(key, newRef);
+      anyModified = true;
+    }
+  }
+
+  if (anyModified) {
+    resources.set(PDFName.of('XObject'), clonedXObjDict);
+  }
+  return anyModified;
+}
+
+function stripTextFromPageNode(doc: PDFDocument, page: ReturnType<PDFDocument['getPage']>): boolean {
+  let modified = false;
+  try {
+    const contentsEntry = page.node.Contents();
+    if (contentsEntry) {
+      const resolved = doc.context.lookup(contentsEntry);
+      const chunks: Uint8Array[] = [];
+      if (resolved instanceof PDFRawStream) {
+        const dec = decodeStreamObjectToBytes(resolved);
+        if (dec) chunks.push(dec);
+      } else if (resolved instanceof PDFArray) {
+        for (let i = 0; i < resolved.size(); i++) {
+          const item = doc.context.lookup(resolved.get(i));
+          const dec = decodeStreamObjectToBytes(item);
+          if (dec) chunks.push(dec);
+        }
+      }
+      if (chunks.length > 0) {
+        const combined = concatByteChunks(chunks);
+        const res = neutralizeTextOperatorsInContentBytes(combined);
+        if (res.modified) {
+          const newStream = doc.context.flateStream(res.bytes);
+          const newRef = doc.context.register(newStream);
+          page.node.set(PDFName.of('Contents'), newRef);
+          modified = true;
+        }
+      }
+    }
+
+    const resEntry = page.node.get(PDFName.of('Resources'));
+    const resDict = resEntry ? doc.context.lookupMaybe(resEntry, PDFDict) : undefined;
+    if (resDict) {
+      const clonedRes = resDict.clone(doc.context);
+      const xMod = stripTextFromResourcesXObjects(doc, clonedRes, 0);
+      if (xMod) {
+        page.node.set(PDFName.of('Resources'), clonedRes);
+        modified = true;
+      }
+    }
+  } catch (err) {
+    console.warn('No se pudo limpiar completamente el stream de texto original:', err);
+  }
+  return modified;
+}
+
+/**
+ * Returns a copy of pdfBytes with ALL text-showing operators removed on the specified 1-based pages,
+ * leaving images, vector drawings, tables, borders, and page backgrounds 100% intact.
+ */
+export async function stripTextFromPdfPages(
+  pdfBytes: Uint8Array,
+  pageNumbers: number[]
+): Promise<{ bytes: Uint8Array; strippedPages: number[] }> {
+  try {
+    const doc = await PDFDocument.load(pdfBytes, { ignoreEncryption: true });
+    const strippedPages: number[] = [];
+    const total = doc.getPageCount();
+    const uniquePages = Array.from(new Set(pageNumbers));
+
+    for (const pNum of uniquePages) {
+      if (pNum < 1 || pNum > total) continue;
+      const page = doc.getPage(pNum - 1);
+      if (stripTextFromPageNode(doc, page)) {
+        strippedPages.push(pNum);
+      }
+    }
+
+    if (strippedPages.length === 0) {
+      return { bytes: pdfBytes, strippedPages: [] };
+    }
+    const outBytes = await doc.save();
+    return { bytes: outBytes, strippedPages };
+  } catch (err) {
+    console.warn('Error eliminando texto original del PDF:', err);
+    return { bytes: pdfBytes, strippedPages: [] };
+  }
 }
 
 /**
@@ -1500,51 +2103,57 @@ export async function exportEditedPdf(
       nativeTexts: [],
     };
 
-    // 0. Handle In-Place Native Text Edits in TWO PASSES:
-    //    Pass 1: Erase ALL original text footprints first so no erase patch can ever clip another line's grown/wrapped text.
-    //    Pass 2: Draw ALL replacement texts cleanly on top in exact baseline position.
+    // 0. Handle In-Place Native Text Edits:
+    //    - If ann.textStripped is true: physically REMOVE original PDF text operators from the page stream
+    //      and render ALL non-deleted nativeTexts cleanly at their reflowed positions (NO erase rectangles!).
+    //    - Otherwise: Two-pass exact-footprint erase + redraw for surgical single-line edits.
     if (ann.nativeTexts && ann.nativeTexts.length > 0) {
-      const editedEntries = ann.nativeTexts.filter((nt) => nt.isModified || nt.isDeleted);
+      const useStripMode = Boolean(ann.textStripped) && stripTextFromPageNode(outDoc, copiedPage);
+      const editedEntries = useStripMode
+        ? ann.nativeTexts.filter((nt) => !nt.isDeleted && nt.currentText.trim().length > 0)
+        : ann.nativeTexts.filter((nt) => nt.isModified || nt.isDeleted);
 
-      // PASS 1: Erase strictly the original glyph footprint for every modified/deleted line
-      for (const nt of editedEntries) {
-        const textFont = getFont(nt.fontFamily, nt.isBold, nt.isItalic);
-        const hasOpaqueMask = Boolean(
-          nt.maskBackground && nt.bgColor && nt.bgColor !== 'transparent' && nt.bgColor !== 'none'
-        );
-        const eraseColorHex = hasOpaqueMask
-          ? nt.bgColor!
-          : nt.detectedBgColor || '#ffffff';
-        const eraseRgb = hexToRgb(eraseColorHex);
+      // PASS 1 (only when NOT stripped): Erase strictly the original glyph footprint for every modified/deleted line
+      if (!useStripMode) {
+        for (const nt of editedEntries) {
+          const textFont = getFont(nt.fontFamily, nt.isBold, nt.isItalic);
+          const hasOpaqueMask = Boolean(
+            nt.maskBackground && nt.bgColor && nt.bgColor !== 'transparent' && nt.bgColor !== 'none'
+          );
+          const eraseColorHex = hasOpaqueMask
+            ? nt.bgColor!
+            : nt.detectedBgColor || '#ffffff';
+          const eraseRgb = hexToRgb(eraseColorHex);
 
-        const origText = nt.originalText || '';
-        const origHasDescenders = /[gpyqjç,;()[\]{}]/i.test(origText);
-        const origFontSize = nt.originalFontSize ?? nt.fontSize;
+          const origText = nt.originalText || '';
+          const origHasDescenders = /[gpyqjç,;()[\]{}]/i.test(origText);
+          const origFontSize = nt.originalFontSize ?? nt.fontSize;
 
-        // Generous vertical envelope on the ORIGINAL glyph box so accents (Á É Ó Ñ) and descenders (g p y q j) never ghost
-        const origCapHeight = origFontSize * 0.92;
-        const origDescender = origHasDescenders ? origFontSize * 0.30 : origFontSize * 0.14;
-        const origSafe = origText.trim() || 'A';
-        const origTextWidth = canUseWinAnsi(origSafe)
-          ? textFont.widthOfTextAtSize(origSafe, origFontSize)
-          : Math.max(12, origSafe.length * origFontSize * 0.65);
+          // Generous vertical envelope on the ORIGINAL glyph box so accents (Á É Ó Ñ) and descenders (g p y q j) never ghost
+          const origCapHeight = origFontSize * 0.92;
+          const origDescender = origHasDescenders ? origFontSize * 0.30 : origFontSize * 0.14;
+          const origSafe = origText.trim() || 'A';
+          const origTextWidth = canUseWinAnsi(origSafe)
+            ? textFont.widthOfTextAtSize(origSafe, origFontSize)
+            : Math.max(12, origSafe.length * origFontSize * 0.65);
 
-        const eraseX = Math.max(0, nt.pdfX - 1);
-        const eraseWidth = Math.min(
-          Math.max(8, pWidth - eraseX),
-          Math.max(nt.pdfWidth || 0, origTextWidth) + 2.5
-        );
+          const eraseX = Math.max(0, nt.pdfX - 1);
+          const eraseWidth = Math.min(
+            Math.max(8, pWidth - eraseX),
+            Math.max(nt.pdfWidth || 0, origTextWidth) + 2.5
+          );
 
-        copiedPage.drawRectangle({
-          x: eraseX,
-          y: Math.max(0, nt.pdfY - origDescender),
-          width: eraseWidth,
-          height: origCapHeight + origDescender,
-          color: rgb(eraseRgb.r, eraseRgb.g, eraseRgb.b),
-        });
+          copiedPage.drawRectangle({
+            x: eraseX,
+            y: Math.max(0, nt.pdfY - origDescender),
+            width: eraseWidth,
+            height: origCapHeight + origDescender,
+            color: rgb(eraseRgb.r, eraseRgb.g, eraseRgb.b),
+          });
+        }
       }
 
-      // PASS 2: Draw updated text wrapped strictly inside page width
+      // PASS 2: Draw updated text wrapped strictly inside page width / column gutter
       for (const nt of editedEntries) {
         if (nt.isDeleted || !nt.currentText.trim()) continue;
 
@@ -1553,7 +2162,10 @@ export async function exportEditedPdf(
 
         const rightMargin = Math.min(20, pWidth * 0.03);
         const bottomMargin = 10;
-        const availableWidth = Math.max(24, pWidth - nt.pdfX - rightMargin);
+        const pageAvailableWidth = Math.max(24, pWidth - nt.pdfX - rightMargin);
+        const availableWidth = nt.maxWidthPt
+          ? Math.max(24, Math.min(pageAvailableWidth, nt.maxWidthPt))
+          : pageAvailableWidth;
 
         const hasOpaqueMask = Boolean(
           nt.maskBackground && nt.bgColor && nt.bgColor !== 'transparent' && nt.bgColor !== 'none'

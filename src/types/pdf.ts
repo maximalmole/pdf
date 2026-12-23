@@ -129,8 +129,10 @@ export interface EditablePdfText {
   currentText: string;
   pdfX: number; // in PDF points (origin at bottom-left)
   pdfY: number; // in PDF points (baseline, origin at bottom-left)
+  originalPdfY?: number; // original extracted baseline Y for reflow / restore
   pdfWidth: number; // in PDF points
   pdfHeight: number; // in PDF points
+  maxWidthPt?: number; // computed max wrap width (respects page edge & next column)
   fontSize: number; // in PDF points
   originalFontSize?: number; // original extracted font size for reset
   fontName?: string;
@@ -195,6 +197,7 @@ export interface PageAnnotations {
   redactions: RedactionAnnotation[];
   images: ImageAnnotation[];
   nativeTexts?: EditablePdfText[]; // In-situ editable PDF text lines
+  textStripped?: boolean; // When true, original PDF text operators are stripped and nativeTexts are rendered reflowed
   formFields?: FormFieldAnnotation[]; // Detected or manually added fillable fields
 }
 

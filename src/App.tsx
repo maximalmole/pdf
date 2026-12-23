@@ -35,6 +35,7 @@ import {
   exportEditedPdf,
   extractPageNativeTexts,
   extractPageFormFields,
+  reflowPageNativeTexts,
 } from './utils/pdfEngine';
 import {
   createSampleContractPdf,
@@ -604,6 +605,7 @@ export default function App() {
 
       const nextAnnotations: Record<number, PageAnnotations> = { ...allAnnotations };
       let updatedCount = 0;
+      let anyAutoFitted = false;
 
       for (const pNum of targetPageNums) {
         const cur: PageAnnotations = nextAnnotations[pNum] || {
@@ -620,8 +622,9 @@ export default function App() {
           ? cur.nativeTexts
           : await extractPageNativeTexts(pdfBytes, pNum);
 
-        nativeTexts = nativeTexts.map((nt) => {
+        const resized = nativeTexts.map((nt) => {
           const orig = nt.originalFontSize ?? nt.fontSize;
+          const origY = nt.originalPdfY ?? nt.pdfY;
           const nextSize =
             options.mode === 'fixed'
               ? options.value
@@ -630,10 +633,19 @@ export default function App() {
           return {
             ...nt,
             originalFontSize: orig,
+            originalPdfY: origY,
             fontSize: nextSize,
             isModified: nextSize !== orig || nt.currentText !== nt.originalText || Boolean(nt.isDeleted),
           };
         });
+
+        const pageMeta = pages.find((p) => p.pageNumber === pNum);
+        const reflowed = reflowPageNativeTexts(
+          resized,
+          pageMeta?.width || 595.28,
+          pageMeta?.height || 841.89
+        );
+        if (reflowed.autoFitted) anyAutoFitted = true;
 
         let texts = cur.texts;
         if (options.includeAddedTexts && texts.length > 0) {
@@ -646,7 +658,12 @@ export default function App() {
           });
         }
 
-        nextAnnotations[pNum] = { ...cur, nativeTexts, texts };
+        nextAnnotations[pNum] = {
+          ...cur,
+          nativeTexts: reflowed.items,
+          texts,
+          textStripped: true,
+        };
       }
 
       pushHistory(true);
@@ -655,12 +672,16 @@ export default function App() {
         ...latestStateRef.current,
         allAnnotations: nextAnnotations,
       };
-      setSuccessNotice(
+      const baseMsg =
         options.mode === 'fixed'
-          ? `Tamaño unificado a ${options.value} pt (${updatedCount} textos actualizados).`
-          : `Tamaño ajustado en ${options.value > 0 ? `+${options.value}` : options.value} pt (${updatedCount} textos actualizados).`
+          ? `Texto original reemplazado y unificado a ${options.value} pt (${updatedCount} líneas ajustadas).`
+          : `Texto original reemplazado y ajustado en ${options.value > 0 ? `+${options.value}` : options.value} pt (${updatedCount} líneas ajustadas).`;
+      setSuccessNotice(
+        anyAutoFitted
+          ? `${baseMsg} Se auto-ajustó la escala para que todo quepa en la hoja sin encimarse.`
+          : `${baseMsg} Las líneas se reacomodaron automáticamente sin encimarse.`
       );
-      setTimeout(() => setSuccessNotice(null), 5000);
+      setTimeout(() => setSuccessNotice(null), 6000);
     } catch (err: any) {
       setErrorNotice(err?.message || 'Error ajustando tamaños de letra.');
     } finally {
@@ -682,11 +703,15 @@ export default function App() {
         if (!cur?.nativeTexts) continue;
         next[pNum] = {
           ...cur,
+          textStripped: false,
           nativeTexts: cur.nativeTexts.map((nt) => {
             const orig = nt.originalFontSize ?? nt.fontSize;
+            const origY = nt.originalPdfY ?? nt.pdfY;
             return {
               ...nt,
               fontSize: orig,
+              pdfY: origY,
+              maxWidthPt: undefined,
               isModified: nt.currentText !== nt.originalText || Boolean(nt.isDeleted),
             };
           }),
@@ -698,7 +723,7 @@ export default function App() {
       };
       return next;
     });
-    setSuccessNotice('Tamaños de letra restaurados a los originales del PDF.');
+    setSuccessNotice('Texto original y tamaños de letra restaurados.');
     setTimeout(() => setSuccessNotice(null), 4000);
   };
 

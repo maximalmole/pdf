@@ -35,6 +35,8 @@ import {
   renderPageToCanvas,
   extractPageNativeTexts,
   formatPageNumberText,
+  stripTextFromPdfPages,
+  reflowPageNativeTexts,
 } from '../utils/pdfEngine';
 
 interface PdfCanvasViewerProps {
@@ -148,13 +150,59 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
     };
   }, [pdfBytes, activePageNumber, annotations.nativeTexts]);
 
+  // When Tamanho Global removes the original text, cache a background-only copy of this page's PDF
+  // (images, tables, lines, colors, borders 100% preserved; text operators physically stripped)
+  const [strippedPagePdf, setStrippedPagePdf] = useState<{
+    sourceBytes: Uint8Array;
+    pageNumber: number;
+    bytes: Uint8Array;
+    stripped: boolean;
+  } | null>(null);
+
+  useEffect(() => {
+    let isMounted = true;
+    if (!annotations.textStripped || !pdfBytes) {
+      return;
+    }
+    if (
+      strippedPagePdf &&
+      strippedPagePdf.sourceBytes === pdfBytes &&
+      strippedPagePdf.pageNumber === activePageNumber
+    ) {
+      return;
+    }
+    stripTextFromPdfPages(pdfBytes, [activePageNumber]).then((res) => {
+      if (!isMounted) return;
+      setStrippedPagePdf({
+        sourceBytes: pdfBytes,
+        pageNumber: activePageNumber,
+        bytes: res.bytes,
+        stripped: res.strippedPages.includes(activePageNumber),
+      });
+    });
+    return () => {
+      isMounted = false;
+    };
+  }, [annotations.textStripped, pdfBytes, activePageNumber, strippedPagePdf]);
+
+  const strippedCacheMatches =
+    Boolean(annotations.textStripped) &&
+    Boolean(strippedPagePdf) &&
+    strippedPagePdf!.sourceBytes === pdfBytes &&
+    strippedPagePdf!.pageNumber === activePageNumber;
+
+  const isOriginalTextRemoved = strippedCacheMatches && strippedPagePdf!.stripped;
+  const effectivePdfBytes = strippedCacheMatches ? strippedPagePdf!.bytes : pdfBytes;
+
   // Render page when bytes, pageNumber, scale, or rotation change
   const renderPdf = useCallback(async () => {
-    if (!pdfBytes || !canvasRef.current) return;
+    if (!effectivePdfBytes || !canvasRef.current) return;
+    // Wait until the stripped background PDF is ready so the original text never flashes back underneath
+    if (annotations.textStripped && !strippedCacheMatches) return;
     setIsRendering(true);
     try {
       const dimensions = await renderPageToCanvas(
-        pdfBytes,
+        effectivePdfBytes,
         activePageNumber,
         canvasRef.current,
         scale,
@@ -166,7 +214,7 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
     } finally {
       setIsRendering(false);
     }
-  }, [pdfBytes, activePageNumber, scale, pageRotation]);
+  }, [effectivePdfBytes, activePageNumber, scale, pageRotation, annotations.textStripped, strippedCacheMatches]);
 
   useEffect(() => {
     renderPdf();
@@ -421,6 +469,17 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
   };
 
   // Native text edit handlers
+  const commitNativeTextsUpdate = (nextList: EditablePdfText[]) => {
+    const effectivePageWidth = pageWidth || (canvasDimensions.width / scale);
+    const finalList = annotations.textStripped
+      ? reflowPageNativeTexts(nextList, effectivePageWidth, pagePtHeight).items
+      : nextList;
+    onUpdateAnnotations({
+      ...annotations,
+      nativeTexts: finalList,
+    });
+  };
+
   const updateNativeText = (id: string, newText: string) => {
     if (!annotations.nativeTexts) return;
     const updated = annotations.nativeTexts.map((nt) => {
@@ -434,10 +493,7 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
       }
       return nt;
     });
-    onUpdateAnnotations({
-      ...annotations,
-      nativeTexts: updated,
-    });
+    commitNativeTextsUpdate(updated);
   };
 
   const revertNativeText = (id: string) => {
@@ -448,16 +504,14 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
           ...nt,
           currentText: nt.originalText,
           fontSize: nt.originalFontSize ?? nt.fontSize,
+          pdfY: nt.originalPdfY ?? nt.pdfY,
           isModified: false,
           isDeleted: false,
         };
       }
       return nt;
     });
-    onUpdateAnnotations({
-      ...annotations,
-      nativeTexts: updated,
-    });
+    commitNativeTextsUpdate(updated);
   };
 
   const deleteNativeText = (id: string) => {
@@ -472,10 +526,7 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
       }
       return nt;
     });
-    onUpdateAnnotations({
-      ...annotations,
-      nativeTexts: updated,
-    });
+    commitNativeTextsUpdate(updated);
   };
 
   const updateNativeTextProps = (id: string, updates: Partial<EditablePdfText>) => {
@@ -490,10 +541,7 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
       }
       return nt;
     });
-    onUpdateAnnotations({
-      ...annotations,
-      nativeTexts: updated,
-    });
+    commitNativeTextsUpdate(updated);
   };
 
   const updateTextAnnotation = (id: string, updates: Partial<TextAnnotation>) => {
@@ -833,19 +881,23 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
               const isEditing = editingNativeTextId === nt.id;
               const isModified = nt.isModified;
               const isDeleted = nt.isDeleted;
+              const showErasePatch = !isOriginalTextRemoved;
+              const renderAsReplacement = isModified || Boolean(annotations.textStripped);
 
-              // If deleted, mask the exact original footprint with matched background color
+              // If deleted, hide completely (and only paint an erase patch if original text wasn't already stripped)
               if (isDeleted) {
                 return (
                   <div
                     key={nt.id}
-                    className="absolute border border-rose-300/40 rounded flex items-center justify-end px-1 z-10"
+                    className={`absolute rounded flex items-center justify-end px-1 z-10 ${
+                      showErasePatch ? 'border border-rose-300/40' : 'opacity-40 hover:opacity-100'
+                    }`}
                     style={{
                       left: `${Math.max(0, origBox.screenLeft - 1)}px`,
                       top: `${Math.max(0, origBox.screenTop - 1)}px`,
                       width: `${origBox.screenWidth + 3}px`,
                       height: `${origBox.screenHeight + 2}px`,
-                      backgroundColor: nt.detectedBgColor || '#ffffff',
+                      backgroundColor: showErasePatch ? nt.detectedBgColor || '#ffffff' : 'transparent',
                     }}
                   >
                     <button
@@ -862,7 +914,10 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
 
               // Active editing state (user clicked to edit this exact text)
               const rightMarginPx = Math.min(20, pageWidth * 0.03) * scale;
-              const maxAvailableWidth = Math.max(32, canvasDimensions.width - screenLeft - rightMarginPx);
+              const pageMaxAvailableWidth = Math.max(32, canvasDimensions.width - screenLeft - rightMarginPx);
+              const maxAvailableWidth = nt.maxWidthPt
+                ? Math.max(32, Math.min(pageMaxAvailableWidth, nt.maxWidthPt * scale))
+                : pageMaxAvailableWidth;
               if (isEditing) {
                 const hasOpaqueBg = Boolean(
                   nt.maskBackground && nt.bgColor && nt.bgColor !== 'transparent' && nt.bgColor !== 'none'
@@ -875,18 +930,20 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
                 const clampedWidth = Math.min(maxAvailableWidth, desiredWidth);
                 return (
                   <React.Fragment key={nt.id}>
-                    {/* Tight erase patch over ONLY the original text box so it doesn't ghost behind editing */}
-                    <div
-                      aria-hidden="true"
-                      className="absolute pointer-events-none z-30"
-                      style={{
-                        left: `${Math.max(0, origBox.screenLeft - 1)}px`,
-                        top: `${Math.max(0, origBox.screenTop - 1)}px`,
-                        width: `${origBox.screenWidth + 3}px`,
-                        height: `${origBox.screenHeight + 2}px`,
-                        backgroundColor: eraseBgColor,
-                      }}
-                    />
+                    {/* Tight erase patch ONLY if original PDF text operators haven't been stripped yet */}
+                    {showErasePatch && (
+                      <div
+                        aria-hidden="true"
+                        className="absolute pointer-events-none z-30"
+                        style={{
+                          left: `${Math.max(0, origBox.screenLeft - 1)}px`,
+                          top: `${Math.max(0, origBox.screenTop - 1)}px`,
+                          width: `${origBox.screenWidth + 3}px`,
+                          height: `${origBox.screenHeight + 2}px`,
+                          backgroundColor: eraseBgColor,
+                        }}
+                      />
+                    )}
                   <div
                     className="absolute z-40 ring-2 ring-emerald-500 rounded p-0 flex flex-col shadow-2xl"
                     style={{
@@ -1088,8 +1145,8 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
                 );
               }
 
-              // Modified text run: erase ONLY original text footprint with matched bg color, keep grown text transparent in its original color
-              if (isModified) {
+              // Modified text run OR any line on a text-stripped page: render clean transparent reflowed text
+              if (renderAsReplacement) {
                 const hasOpaqueBg = Boolean(
                   nt.maskBackground && nt.bgColor && nt.bgColor !== 'transparent' && nt.bgColor !== 'none'
                 );
@@ -1101,18 +1158,20 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
                 const fitsSingleLine = desiredWidth <= maxAvailableWidth;
                 return (
                   <React.Fragment key={nt.id}>
-                    {/* Exact-footprint erase patch anchored strictly to the ORIGINAL text box */}
-                    <div
-                      aria-hidden="true"
-                      className="absolute pointer-events-none z-10"
-                      style={{
-                        left: `${Math.max(0, origBox.screenLeft - 1)}px`,
-                        top: `${Math.max(0, origBox.screenTop - 1)}px`,
-                        width: `${origBox.screenWidth + 3}px`,
-                        height: `${origBox.screenHeight + 2}px`,
-                        backgroundColor: eraseBgColor,
-                      }}
-                    />
+                    {/* Exact-footprint erase patch ONLY when original PDF text stream wasn't stripped */}
+                    {showErasePatch && (
+                      <div
+                        aria-hidden="true"
+                        className="absolute pointer-events-none z-10"
+                        style={{
+                          left: `${Math.max(0, origBox.screenLeft - 1)}px`,
+                          top: `${Math.max(0, origBox.screenTop - 1)}px`,
+                          width: `${origBox.screenWidth + 3}px`,
+                          height: `${origBox.screenHeight + 2}px`,
+                          backgroundColor: eraseBgColor,
+                        }}
+                      />
+                    )}
                   <div
                     onClick={() => {
                       setEditingNativeTextId(nt.id);
@@ -1128,7 +1187,7 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
                       minHeight: `${screenHeight}px`,
                       backgroundColor: maskBgColor,
                     }}
-                    title="Texto editado. Haz clic para volver a editar"
+                    title="Haz clic para editar este texto"
                   >
                     <span
                       className="leading-[1.15] whitespace-pre-wrap break-words min-w-0 flex-1"
@@ -1143,7 +1202,9 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
                     >
                       {nt.currentText}
                     </span>
-                    <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 shrink-0 ml-1 mt-1 opacity-70 group-hover:opacity-100" title="Modificado" />
+                    {isModified && (
+                      <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 shrink-0 ml-1 mt-1 opacity-0 group-hover:opacity-100 transition-opacity" title="Modificado" />
+                    )}
                   </div>
                   </React.Fragment>
                 );
