@@ -1126,8 +1126,75 @@ function canUseWinAnsi(text: string): boolean {
 }
 
 /**
+ * Wraps text into lines that fit inside maxWidth using a caller-supplied width measurer.
+ * Breaks individual oversized words gracefully so no line ever leaves the page.
+ */
+function wrapTextToWidth(
+  text: string,
+  maxWidth: number,
+  measureWidth: (s: string) => number
+): string[] {
+  const safeMax = Math.max(12, maxWidth);
+  const paragraphs = text.split(/\r?\n/);
+  const result: string[] = [];
+
+  for (const para of paragraphs) {
+    if (!para) {
+      result.push('');
+      continue;
+    }
+    const words = para.split(/\s+/).filter(Boolean);
+    if (words.length === 0) {
+      result.push('');
+      continue;
+    }
+
+    let current = '';
+    const pushLongToken = (token: string) => {
+      let chunk = '';
+      for (let i = 0; i < token.length; i++) {
+        const next = chunk + token[i];
+        if (chunk && measureWidth(next) > safeMax) {
+          result.push(chunk);
+          chunk = token[i];
+        } else {
+          chunk = next;
+        }
+      }
+      current = chunk;
+    };
+
+    for (const word of words) {
+      if (!current) {
+        if (measureWidth(word) <= safeMax) {
+          current = word;
+        } else {
+          pushLongToken(word);
+        }
+      } else {
+        const candidate = `${current} ${word}`;
+        if (measureWidth(candidate) <= safeMax) {
+          current = candidate;
+        } else {
+          result.push(current);
+          if (measureWidth(word) <= safeMax) {
+            current = word;
+          } else {
+            pushLongToken(word);
+          }
+        }
+      }
+    }
+    if (current) result.push(current);
+  }
+
+  return result.length > 0 ? result : [''];
+}
+
+/**
  * Renders Unicode text (e.g., Chinese, Japanese, Korean, Arabic, Russian) onto a transparent PNG
  * so pdf-lib can embed any language cleanly without WinAnsi errors.
+ * Automatically wraps lines inside maxWidthPt when provided.
  */
 function renderUnicodeTextToPng(
   text: string,
@@ -1135,8 +1202,9 @@ function renderUnicodeTextToPng(
   color: string,
   fontFamily?: FontFamilyType,
   isBold?: boolean,
-  isItalic?: boolean
-): { dataUrl: string; widthPt: number; heightPt: number } {
+  isItalic?: boolean,
+  maxWidthPt?: number
+): { dataUrl: string; widthPt: number; heightPt: number; lines: string[]; lineHeightPt: number } {
   const dpr = 3;
   const cssFamily =
     fontFamily === 'TimesRoman'
@@ -1148,8 +1216,15 @@ function renderUnicodeTextToPng(
 
   const measure = document.createElement('canvas').getContext('2d')!;
   measure.font = fontStr;
-  const widthPt = Math.max(8, Math.ceil(measure.measureText(text).width) + 4);
-  const heightPt = Math.ceil(fontSize * 1.35);
+  const lineHeightPt = fontSize * 1.18;
+  const lines =
+    maxWidthPt && maxWidthPt > 12
+      ? wrapTextToWidth(text, maxWidthPt - 4, (s) => measure.measureText(s).width)
+      : text.split(/\r?\n/);
+
+  const widest = lines.reduce((m, l) => Math.max(m, measure.measureText(l).width), 0);
+  const widthPt = Math.max(8, Math.ceil(widest) + 4);
+  const heightPt = Math.ceil(fontSize * 0.35 + lines.length * lineHeightPt);
 
   const canvas = document.createElement('canvas');
   canvas.width = widthPt * dpr;
@@ -1159,9 +1234,11 @@ function renderUnicodeTextToPng(
   ctx.font = fontStr;
   ctx.fillStyle = color;
   ctx.textBaseline = 'alphabetic';
-  ctx.fillText(text, 1, fontSize);
+  lines.forEach((line, idx) => {
+    ctx.fillText(line, 1, fontSize + idx * lineHeightPt);
+  });
 
-  return { dataUrl: canvas.toDataURL('image/png'), widthPt, heightPt };
+  return { dataUrl: canvas.toDataURL('image/png'), widthPt, heightPt, lines, lineHeightPt };
 }
 
 /**
@@ -1240,57 +1317,97 @@ export async function exportEditedPdf(
           const textFont = getFont(nt.fontFamily, nt.isBold, nt.isItalic);
           const fontRgb = hexToRgb(nt.color || '#000000');
 
+          const rightMargin = Math.min(20, pWidth * 0.03);
+          const bottomMargin = 10;
+          const availableWidth = Math.max(24, pWidth - nt.pdfX - rightMargin);
+
           // Erase the original text with a matching clean background rectangle
           // Use exact typographic bounds so we NEVER cut table lines or cell borders!
           const maskRgb = (nt.bgColor && nt.bgColor !== 'transparent' && nt.bgColor !== 'none')
             ? hexToRgb(nt.bgColor)
             : { r: 1, g: 1, b: 1 };
-          
+
           const textToCheck = (nt.currentText || '') + (nt.originalText || '');
           const hasDescenders = /[gpyqjç,;]/i.test(textToCheck);
-          
-          // Cap height is ~0.70 of fontSize, ascenders are ~0.72.
-          // Keep cap height at 0.72 so it NEVER reaches the table line above it!
-          const capHeight = nt.fontSize * 0.72;
-          const descenderDepth = hasDescenders ? nt.fontSize * 0.15 : nt.fontSize * 0.02;
-          
-          const maskY = Math.max(0, nt.pdfY - descenderDepth);
-          const maskHeight = capHeight + descenderDepth;
+          const origFontSize = nt.originalFontSize ?? nt.fontSize;
 
-          // Calculate exact typographic width of characters so it NEVER bleeds left or right into borders
-          const safeOrig = nt.originalText.trim() || 'A';
-          const safeCur = nt.currentText.trim() || 'A';
-          const origTextWidth = canUseWinAnsi(safeOrig)
-            ? textFont.widthOfTextAtSize(safeOrig, nt.fontSize)
-            : Math.max(12, safeOrig.length * nt.fontSize * 0.65);
-          const curTextWidth = canUseWinAnsi(safeCur)
-            ? textFont.widthOfTextAtSize(safeCur, nt.fontSize)
-            : Math.max(12, safeCur.length * nt.fontSize * 0.65);
-          const maskWidth = Math.max(origTextWidth, curTextWidth);
-          const maskX = nt.pdfX;
+          // Cap height covers the original glyphs without reaching table borders above
+          const origCapHeight = origFontSize * 0.72;
+          const origDescender = hasDescenders ? origFontSize * 0.15 : origFontSize * 0.02;
+          const origSafe = nt.originalText.trim() || 'A';
+          const origTextWidth = canUseWinAnsi(origSafe)
+            ? textFont.widthOfTextAtSize(origSafe, origFontSize)
+            : Math.max(12, origSafe.length * origFontSize * 0.65);
 
           copiedPage.drawRectangle({
-            x: maskX,
-            y: maskY,
-            width: maskWidth,
-            height: maskHeight,
+            x: nt.pdfX,
+            y: Math.max(0, nt.pdfY - origDescender),
+            width: Math.min(availableWidth, Math.max(nt.pdfWidth || 0, origTextWidth)),
+            height: origCapHeight + origDescender,
             color: rgb(maskRgb.r, maskRgb.g, maskRgb.b),
           });
 
-          // Write updated text at exact same PDF baseline:
+          // Write updated text wrapped strictly inside page width (and shrinking gracefully if hitting bottom margin)
           if (!nt.isDeleted && nt.currentText.trim()) {
             const isWinAnsiSafe = canUseWinAnsi(nt.currentText);
-            let drawnTextWidth = curTextWidth;
 
             if (isWinAnsiSafe) {
-              copiedPage.drawText(nt.currentText, {
-                x: nt.pdfX,
-                y: nt.pdfY,
-                size: nt.fontSize,
-                font: textFont,
-                color: rgb(fontRgb.r, fontRgb.g, fontRgb.b),
+              let effectiveSize = nt.fontSize;
+              let wrappedLines = wrapTextToWidth(
+                nt.currentText,
+                availableWidth,
+                (s) => textFont.widthOfTextAtSize(s, effectiveSize)
+              );
+              let lineHeight = effectiveSize * 1.18;
+
+              // Ensure wrapped multi-line block does not run off the bottom of the page
+              while (
+                effectiveSize > 6 &&
+                nt.pdfY - (wrappedLines.length - 1) * lineHeight < bottomMargin
+              ) {
+                effectiveSize = Math.max(6, Number((effectiveSize - 0.5).toFixed(1)));
+                lineHeight = effectiveSize * 1.18;
+                wrappedLines = wrapTextToWidth(
+                  nt.currentText,
+                  availableWidth,
+                  (s) => textFont.widthOfTextAtSize(s, effectiveSize)
+                );
+              }
+
+              const capH = effectiveSize * 0.72;
+              const descH = hasDescenders ? effectiveSize * 0.15 : effectiveSize * 0.04;
+
+              // Cover every wrapped line cleanly so text doesn't collide with underlying text
+              wrappedLines.forEach((line, idx) => {
+                const lineY = nt.pdfY - idx * lineHeight;
+                if (lineY < 2) return;
+                const lineW = Math.min(
+                  availableWidth,
+                  textFont.widthOfTextAtSize(line || ' ', effectiveSize)
+                );
+                copiedPage.drawRectangle({
+                  x: nt.pdfX,
+                  y: Math.max(0, lineY - descH),
+                  width: lineW,
+                  height: capH + descH,
+                  color: rgb(maskRgb.r, maskRgb.g, maskRgb.b),
+                });
+                copiedPage.drawText(line, {
+                  x: nt.pdfX,
+                  y: lineY,
+                  size: effectiveSize,
+                  font: textFont,
+                  color: rgb(fontRgb.r, fontRgb.g, fontRgb.b),
+                });
+                if (nt.isUnderline) {
+                  copiedPage.drawLine({
+                    start: { x: nt.pdfX, y: lineY - 1.5 },
+                    end: { x: nt.pdfX + lineW, y: lineY - 1.5 },
+                    thickness: Math.max(0.75, effectiveSize * 0.06),
+                    color: rgb(fontRgb.r, fontRgb.g, fontRgb.b),
+                  });
+                }
               });
-              drawnTextWidth = textFont.widthOfTextAtSize(nt.currentText, nt.fontSize);
             } else {
               const rendered = renderUnicodeTextToPng(
                 nt.currentText,
@@ -1298,25 +1415,35 @@ export async function exportEditedPdf(
                 nt.color || '#000000',
                 nt.fontFamily,
                 nt.isBold,
-                nt.isItalic
+                nt.isItalic,
+                availableWidth
               );
               const png = await outDoc.embedPng(rendered.dataUrl);
+              const drawY = Math.max(
+                bottomMargin,
+                nt.pdfY + nt.fontSize - rendered.heightPt
+              );
+              copiedPage.drawRectangle({
+                x: nt.pdfX,
+                y: Math.max(0, drawY - 1),
+                width: Math.min(availableWidth, rendered.widthPt),
+                height: rendered.heightPt + 1,
+                color: rgb(maskRgb.r, maskRgb.g, maskRgb.b),
+              });
               copiedPage.drawImage(png, {
                 x: nt.pdfX,
-                y: Math.max(0, nt.pdfY - nt.fontSize * 0.3),
-                width: rendered.widthPt,
+                y: drawY,
+                width: Math.min(availableWidth, rendered.widthPt),
                 height: rendered.heightPt,
               });
-              drawnTextWidth = rendered.widthPt;
-            }
-
-            if (nt.isUnderline) {
-              copiedPage.drawLine({
-                start: { x: nt.pdfX, y: nt.pdfY - 1.5 },
-                end: { x: nt.pdfX + drawnTextWidth, y: nt.pdfY - 1.5 },
-                thickness: Math.max(0.75, nt.fontSize * 0.06),
-                color: rgb(fontRgb.r, fontRgb.g, fontRgb.b),
-              });
+              if (nt.isUnderline) {
+                copiedPage.drawLine({
+                  start: { x: nt.pdfX, y: drawY },
+                  end: { x: nt.pdfX + Math.min(availableWidth, rendered.widthPt), y: drawY },
+                  thickness: Math.max(0.75, nt.fontSize * 0.06),
+                  color: rgb(fontRgb.r, fontRgb.g, fontRgb.b),
+                });
+              }
             }
           }
         }
@@ -1443,31 +1570,53 @@ export async function exportEditedPdf(
       if (!txt.text.trim()) continue;
       const textColor = hexToRgb(txt.fontColor || '#000000');
       const fontToUse = getFont(txt.fontFamily, txt.isBold, txt.isItalic);
-      // In PDF user space, y is the baseline from bottom
+      const rightMargin = Math.min(20, pWidth * 0.03);
+      const bottomMargin = 10;
+      const pdfX = Math.max(4, Math.min(txt.x, pWidth - 28));
+      const availableWidth = Math.max(24, pWidth - pdfX - rightMargin);
       const pdfY = pHeight - txt.y - txt.fontSize;
-      const pdfX = txt.x;
-
-      if (txt.bgColor && txt.bgColor !== 'transparent' && txt.bgColor !== 'none') {
-        const bgRgb = hexToRgb(txt.bgColor);
-        const textWidth = canUseWinAnsi(txt.text)
-          ? fontToUse.widthOfTextAtSize(txt.text, txt.fontSize)
-          : Math.max(12, txt.text.length * txt.fontSize * 0.65);
-        copiedPage.drawRectangle({
-          x: pdfX - 2,
-          y: Math.max(0, pdfY - 2),
-          width: textWidth + 4,
-          height: txt.fontSize + 4,
-          color: rgb(bgRgb.r, bgRgb.g, bgRgb.b),
-        });
-      }
+      const hasBg = txt.bgColor && txt.bgColor !== 'transparent' && txt.bgColor !== 'none';
+      const bgRgb = hasBg ? hexToRgb(txt.bgColor!) : null;
 
       if (canUseWinAnsi(txt.text)) {
-        copiedPage.drawText(txt.text, {
-          x: pdfX,
-          y: Math.max(0, pdfY),
-          size: txt.fontSize,
-          font: fontToUse,
-          color: rgb(textColor.r, textColor.g, textColor.b),
+        const lines = wrapTextToWidth(
+          txt.text,
+          availableWidth,
+          (s) => fontToUse.widthOfTextAtSize(s, txt.fontSize)
+        );
+        const lineHeight = txt.fontSize * 1.2;
+
+        lines.forEach((line, idx) => {
+          const lineY = pdfY - idx * lineHeight;
+          if (lineY < bottomMargin - txt.fontSize) return;
+          const lineWidth = Math.min(
+            availableWidth,
+            fontToUse.widthOfTextAtSize(line || ' ', txt.fontSize)
+          );
+          if (bgRgb) {
+            copiedPage.drawRectangle({
+              x: pdfX - 2,
+              y: Math.max(0, lineY - 2),
+              width: lineWidth + 4,
+              height: txt.fontSize + 4,
+              color: rgb(bgRgb.r, bgRgb.g, bgRgb.b),
+            });
+          }
+          copiedPage.drawText(line, {
+            x: pdfX,
+            y: Math.max(0, lineY),
+            size: txt.fontSize,
+            font: fontToUse,
+            color: rgb(textColor.r, textColor.g, textColor.b),
+          });
+          if (txt.isUnderline) {
+            copiedPage.drawLine({
+              start: { x: pdfX, y: lineY - 1.5 },
+              end: { x: pdfX + lineWidth, y: lineY - 1.5 },
+              thickness: Math.max(0.75, txt.fontSize * 0.06),
+              color: rgb(textColor.r, textColor.g, textColor.b),
+            });
+          }
         });
       } else {
         const rendered = renderUnicodeTextToPng(
@@ -1476,27 +1625,37 @@ export async function exportEditedPdf(
           txt.fontColor || '#000000',
           txt.fontFamily,
           txt.isBold,
-          txt.isItalic
+          txt.isItalic,
+          availableWidth
         );
         const png = await outDoc.embedPng(rendered.dataUrl);
+        const drawY = Math.max(
+          0,
+          pHeight - txt.y - rendered.heightPt
+        );
+        if (bgRgb) {
+          copiedPage.drawRectangle({
+            x: pdfX - 2,
+            y: Math.max(0, drawY - 2),
+            width: Math.min(availableWidth, rendered.widthPt) + 4,
+            height: rendered.heightPt + 4,
+            color: rgb(bgRgb.r, bgRgb.g, bgRgb.b),
+          });
+        }
         copiedPage.drawImage(png, {
           x: pdfX,
-          y: Math.max(0, pdfY - txt.fontSize * 0.35),
-          width: rendered.widthPt,
+          y: drawY,
+          width: Math.min(availableWidth, rendered.widthPt),
           height: rendered.heightPt,
         });
-      }
-
-      if (txt.isUnderline) {
-        const textWidth = canUseWinAnsi(txt.text)
-          ? fontToUse.widthOfTextAtSize(txt.text, txt.fontSize)
-          : txt.text.length * txt.fontSize * 0.55;
-        copiedPage.drawLine({
-          start: { x: pdfX, y: pdfY - 1.5 },
-          end: { x: pdfX + textWidth, y: pdfY - 1.5 },
-          thickness: Math.max(0.75, txt.fontSize * 0.06),
-          color: rgb(textColor.r, textColor.g, textColor.b),
-        });
+        if (txt.isUnderline) {
+          copiedPage.drawLine({
+            start: { x: pdfX, y: drawY },
+            end: { x: pdfX + Math.min(availableWidth, rendered.widthPt), y: drawY },
+            thickness: Math.max(0.75, txt.fontSize * 0.06),
+            color: rgb(textColor.r, textColor.g, textColor.b),
+          });
+        }
       }
     }
 

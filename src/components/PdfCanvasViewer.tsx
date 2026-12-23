@@ -818,9 +818,12 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
               }
 
               // Active editing state (user clicked to edit this exact text)
+              const rightMarginPx = Math.min(20, pageWidth * 0.03) * scale;
+              const maxAvailableWidth = Math.max(32, canvasDimensions.width - screenLeft - rightMarginPx);
               if (isEditing) {
                 const maskBgColor = nt.bgColor && nt.bgColor !== 'transparent' ? nt.bgColor : '#ffffff';
-                const inputWidth = Math.max(screenWidth, (nt.currentText.length + 1) * (nt.fontSize || 12) * scale * 0.58);
+                const desiredWidth = Math.max(screenWidth, (nt.currentText.length + 1) * (nt.fontSize || 12) * scale * 0.58);
+                const clampedWidth = Math.min(maxAvailableWidth, desiredWidth);
                 return (
                   <div
                     key={nt.id}
@@ -828,7 +831,8 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
                     style={{
                       left: `${screenLeft}px`,
                       top: `${screenTop}px`,
-                      minWidth: `${inputWidth}px`,
+                      width: `${clampedWidth}px`,
+                      maxWidth: `${maxAvailableWidth}px`,
                       backgroundColor: maskBgColor,
                     }}
                     onMouseDown={(e) => e.stopPropagation()}
@@ -1005,10 +1009,11 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
                 );
               }
 
-              // Modified text run: cleanly covers original text with background color so it is NEVER superimposed
+              // Modified text run: cleanly covers original text and wraps strictly within the page width
               if (isModified) {
                 const maskBgColor = nt.bgColor && nt.bgColor !== 'transparent' ? nt.bgColor : '#ffffff';
-                const textWidth = Math.max(screenWidth, nt.currentText.length * (nt.fontSize || 12) * scale * 0.58);
+                const desiredWidth = Math.max(screenWidth, nt.currentText.length * (nt.fontSize || 12) * scale * 0.58);
+                const fitsSingleLine = desiredWidth <= maxAvailableWidth;
                 return (
                   <div
                     key={nt.id}
@@ -1016,18 +1021,20 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
                       setEditingNativeTextId(nt.id);
                       if (nt.color) onColorChange?.(nt.color);
                     }}
-                    className="absolute z-20 hover:ring-1 hover:ring-emerald-500 cursor-pointer rounded px-0.5 flex items-center justify-between group transition-shadow"
+                    className="absolute z-20 hover:ring-1 hover:ring-emerald-500 cursor-pointer rounded px-0.5 flex items-start justify-between group transition-shadow"
                     style={{
                       left: `${screenLeft}px`,
                       top: `${screenTop}px`,
-                      minWidth: `${textWidth}px`,
-                      height: `${screenHeight}px`,
+                      width: fitsSingleLine ? 'auto' : `${maxAvailableWidth}px`,
+                      minWidth: `${Math.min(screenWidth, maxAvailableWidth)}px`,
+                      maxWidth: `${maxAvailableWidth}px`,
+                      minHeight: `${screenHeight}px`,
                       backgroundColor: maskBgColor,
                     }}
                     title="Texto editado. Haz clic para volver a editar"
                   >
                     <span
-                      className="leading-none whitespace-nowrap"
+                      className="leading-[1.18] whitespace-pre-wrap break-words min-w-0 flex-1"
                       style={{
                         fontSize: `${Math.round((nt.fontSize || 12) * scale)}px`,
                         fontFamily: getFontCssFamily(nt.fontFamily),
@@ -1039,7 +1046,7 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
                     >
                       {nt.currentText}
                     </span>
-                    <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 shrink-0 ml-1 opacity-70 group-hover:opacity-100" title="Modificado" />
+                    <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 shrink-0 ml-1 mt-1 opacity-70 group-hover:opacity-100" title="Modificado" />
                   </div>
                 );
               }
@@ -1245,6 +1252,8 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
             {annotations.texts.map((txt) => {
               const isSelected = selectedTextId === txt.id;
               const isBgTrans = !txt.bgColor || txt.bgColor === 'transparent';
+              const txtRightMarginPx = Math.min(20, pageWidth * 0.03) * scale;
+              const txtMaxWidthPx = Math.max(40, canvasDimensions.width - txt.x * scale - txtRightMarginPx);
               return (
                 <div
                   key={txt.id}
@@ -1269,6 +1278,7 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
                   style={{
                     left: `${txt.x * scale}px`,
                     top: `${txt.y * scale}px`,
+                    maxWidth: `${txtMaxWidthPx}px`,
                     cursor: activeTool === 'select' ? 'move' : 'text',
                   }}
                 >
@@ -1385,27 +1395,47 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
                     </div>
                   )}
 
-                  <div className="flex items-center">
-                    <input
-                      type="text"
-                      value={txt.text}
-                      onFocus={() => setSelectedTextId(txt.id)}
-                      onChange={(e) => {
-                        const newTextVal = e.target.value;
-                        updateTextAnnotation(txt.id, { text: newTextVal });
-                      }}
-                      className="border border-transparent hover:border-slate-500/50 rounded px-1 outline-none transition-colors leading-none"
+                  <div className="flex items-start max-w-full">
+                    <div
+                      className="grid max-w-full"
                       style={{
-                        backgroundColor: isBgTrans ? 'transparent' : (txt.bgColor || '#ffffff'),
-                        color: txt.fontColor,
-                        fontSize: `${txt.fontSize * scale}px`,
-                        fontFamily: getFontCssFamily(txt.fontFamily),
-                        fontWeight: txt.isBold ? 'bold' : 'normal',
-                        fontStyle: txt.isItalic ? 'italic' : 'normal',
-                        textDecoration: txt.isUnderline ? 'underline' : 'none',
-                        width: `${Math.max(60, txt.text.length * (txt.fontSize * scale * 0.65))}px`,
+                        maxWidth: `${txtMaxWidthPx}px`,
                       }}
-                    />
+                    >
+                      <span
+                        aria-hidden="true"
+                        className="col-start-1 row-start-1 invisible whitespace-pre-wrap break-words border border-transparent px-1 leading-[1.2]"
+                        style={{
+                          fontSize: `${txt.fontSize * scale}px`,
+                          fontFamily: getFontCssFamily(txt.fontFamily),
+                          fontWeight: txt.isBold ? 'bold' : 'normal',
+                          fontStyle: txt.isItalic ? 'italic' : 'normal',
+                          minWidth: '60px',
+                          maxWidth: `${txtMaxWidthPx}px`,
+                        }}
+                      >
+                        {(txt.text || ' ') + '\u200b'}
+                      </span>
+                      <textarea
+                        rows={1}
+                        value={txt.text}
+                        onFocus={() => setSelectedTextId(txt.id)}
+                        onChange={(e) => {
+                          const newTextVal = e.target.value;
+                          updateTextAnnotation(txt.id, { text: newTextVal });
+                        }}
+                        className="col-start-1 row-start-1 w-full h-full resize-none overflow-hidden border border-transparent hover:border-slate-500/50 rounded px-1 outline-none transition-colors leading-[1.2] whitespace-pre-wrap break-words"
+                        style={{
+                          backgroundColor: isBgTrans ? 'transparent' : (txt.bgColor || '#ffffff'),
+                          color: txt.fontColor,
+                          fontSize: `${txt.fontSize * scale}px`,
+                          fontFamily: getFontCssFamily(txt.fontFamily),
+                          fontWeight: txt.isBold ? 'bold' : 'normal',
+                          fontStyle: txt.isItalic ? 'italic' : 'normal',
+                          textDecoration: txt.isUnderline ? 'underline' : 'none',
+                        }}
+                      />
+                    </div>
                     {activeTool === 'select' && (
                       <button
                         onClick={(e) => {

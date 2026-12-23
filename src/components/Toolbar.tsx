@@ -304,8 +304,8 @@ export const Toolbar: React.FC<ToolbarProps> = ({
             title="Modificar en automático el tamaño de letra de todo el documento"
             className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-md font-medium text-slate-300 hover:text-white hover:bg-slate-800 transition-colors"
           >
-            <ALargeSmall className="w-3.5 h-3.5 text-amber-400" />
-            <span className="hidden xl:inline">Tamaño Global</span>
+            <ALargeSmall className="w-3.5 h-3.5 text-[#00ff66]" />
+            <span className="hidden md:inline">Tamaño Global</span>
           </button>
         )}
 
