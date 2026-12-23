@@ -142,14 +142,14 @@ export const Toolbar: React.FC<ToolbarProps> = ({
   const isTextMode = activeTool === 'text' || activeTool === 'edit_native_text';
 
   return (
-    <div className="bg-[#051008] border-b border-emerald-500/20 px-3 py-2 flex flex-wrap items-center justify-between gap-2.5 text-xs z-20 shadow-sm">
-      {/* Primary Tool buttons */}
-      <div className="flex flex-wrap items-center gap-1 bg-slate-900/90 p-1 rounded-lg border border-slate-800">
+    <div className="bg-[#051008] border-b border-emerald-500/20 px-2.5 md:px-3 py-2 flex flex-col md:flex-row md:flex-wrap items-stretch md:items-center justify-between gap-2 text-xs z-20 shadow-sm">
+      {/* Primary Tool buttons (horizontally scrollable on mobile, wrapped on desktop) */}
+      <div className="flex flex-nowrap md:flex-wrap items-center gap-1 bg-slate-900/90 p-1 rounded-lg border border-slate-800 overflow-x-auto md:overflow-visible no-scrollbar">
         {/* Native Text Direct Editor Mode */}
         <button
           onClick={() => onSelectTool('edit_native_text')}
           title="Modo Edición Directa: Haz clic en cualquier texto del PDF para editarlo in-situ sin tapar la estructura"
-          className={`flex items-center gap-1.5 px-3 py-1.5 rounded-md font-semibold transition-all ${
+          className={`shrink-0 whitespace-nowrap flex items-center gap-1.5 px-3 py-1.5 rounded-md font-semibold transition-all ${
             activeTool === 'edit_native_text'
               ? 'bg-gradient-to-r from-emerald-600 to-teal-600 text-white shadow-md shadow-emerald-950/40 ring-1 ring-emerald-400'
               : 'text-emerald-400 hover:text-emerald-300 hover:bg-emerald-950/30'
@@ -169,20 +169,20 @@ export const Toolbar: React.FC<ToolbarProps> = ({
         <button
           onClick={() => onSelectTool('select')}
           title="Seleccionar / Mover elementos creados"
-          className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-md font-medium transition-colors ${
+          className={`shrink-0 whitespace-nowrap flex items-center gap-1.5 px-2.5 py-1.5 rounded-md font-medium transition-colors ${
             activeTool === 'select'
               ? 'bg-indigo-600 text-white shadow-sm'
               : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800'
           }`}
         >
           <MousePointer className="w-3.5 h-3.5" />
-          <span className="hidden sm:inline">Mover</span>
+          <span>Mover</span>
         </button>
 
         <button
           onClick={() => onSelectTool('text')}
           title="Añadir nuevo texto libre con fondo transparente y opciones de formato"
-          className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-md font-medium transition-colors ${
+          className={`shrink-0 whitespace-nowrap flex items-center gap-1.5 px-2.5 py-1.5 rounded-md font-medium transition-colors ${
             activeTool === 'text'
               ? 'bg-indigo-600 text-white shadow-sm'
               : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800'
@@ -195,7 +195,7 @@ export const Toolbar: React.FC<ToolbarProps> = ({
         <button
           onClick={() => onSelectTool('draw')}
           title="Pluma para dibujar o escribir a mano alzada"
-          className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-md font-medium transition-colors ${
+          className={`shrink-0 whitespace-nowrap flex items-center gap-1.5 px-2.5 py-1.5 rounded-md font-medium transition-colors ${
             activeTool === 'draw'
               ? 'bg-indigo-600 text-white shadow-sm'
               : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800'
@@ -208,20 +208,20 @@ export const Toolbar: React.FC<ToolbarProps> = ({
         <button
           onClick={() => onSelectTool('highlight')}
           title="Resaltador transparente"
-          className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-md font-medium transition-colors ${
+          className={`shrink-0 whitespace-nowrap flex items-center gap-1.5 px-2.5 py-1.5 rounded-md font-medium transition-colors ${
             activeTool === 'highlight'
               ? 'bg-indigo-600 text-white shadow-sm'
               : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800'
           }`}
         >
           <Highlighter className="w-3.5 h-3.5" />
-          <span className="hidden sm:inline">Resaltar</span>
+          <span>Resaltar</span>
         </button>
 
         <button
           onClick={onOpenSignatureModal}
           title="Firma digital (Dibujar o escribir)"
-          className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-md font-medium transition-colors ${
+          className={`shrink-0 whitespace-nowrap flex items-center gap-1.5 px-2.5 py-1.5 rounded-md font-medium transition-colors ${
             activeTool === 'signature'
               ? 'bg-indigo-600 text-white shadow-sm'
               : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800'
@@ -234,27 +234,27 @@ export const Toolbar: React.FC<ToolbarProps> = ({
         <button
           onClick={onOpenStampModal}
           title="Sellos oficiales (Aprobado, Confidencial...)"
-          className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-md font-medium transition-colors ${
+          className={`shrink-0 whitespace-nowrap flex items-center gap-1.5 px-2.5 py-1.5 rounded-md font-medium transition-colors ${
             activeTool === 'stamp'
               ? 'bg-indigo-600 text-white shadow-sm'
               : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800'
           }`}
         >
           <Stamp className="w-3.5 h-3.5" />
-          <span className="hidden sm:inline">Sello</span>
+          <span>Sello</span>
         </button>
 
         <button
           onClick={() => onSelectTool('redaction')}
           title="Censurar datos sensibles (Caja negra)"
-          className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-md font-medium transition-colors ${
+          className={`shrink-0 whitespace-nowrap flex items-center gap-1.5 px-2.5 py-1.5 rounded-md font-medium transition-colors ${
             activeTool === 'redaction'
               ? 'bg-indigo-600 text-white shadow-sm'
               : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800'
           }`}
         >
           <EyeOff className="w-3.5 h-3.5" />
-          <span className="hidden md:inline">Censurar</span>
+          <span>Censurar</span>
         </button>
 
         <input
@@ -267,25 +267,25 @@ export const Toolbar: React.FC<ToolbarProps> = ({
         <button
           onClick={() => imageInputRef.current?.click()}
           title="Insertar imagen o logotipo sobre el PDF"
-          className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-md font-medium text-slate-400 hover:text-slate-200 hover:bg-slate-800 transition-colors"
+          className="shrink-0 whitespace-nowrap flex items-center gap-1.5 px-2.5 py-1.5 rounded-md font-medium text-slate-400 hover:text-slate-200 hover:bg-slate-800 transition-colors"
         >
           <ImageIcon className="w-3.5 h-3.5" />
-          <span className="hidden lg:inline">Imagen</span>
+          <span>Imagen</span>
         </button>
 
-        <div className="h-4 w-px bg-slate-800 mx-0.5 hidden sm:block" />
+        <div className="h-4 w-px bg-slate-800 mx-0.5 shrink-0" />
 
         <button
           onClick={() => onSelectTool('form_fill')}
           title="Detectar y llenar campos de formulario (o haz clic en un espacio en blanco para crear un campo)"
-          className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-md font-medium transition-colors ${
+          className={`shrink-0 whitespace-nowrap flex items-center gap-1.5 px-2.5 py-1.5 rounded-md font-medium transition-colors ${
             activeTool === 'form_fill'
               ? 'bg-cyan-600 text-white shadow-sm'
               : 'text-cyan-400 hover:text-cyan-300 hover:bg-cyan-950/30'
           }`}
         >
           <ClipboardEdit className="w-3.5 h-3.5" />
-          <span className="hidden sm:inline">Formularios</span>
+          <span>Formularios</span>
           {formFieldsCount > 0 && (
             <span className="px-1.5 py-0.2 bg-cyan-500/30 border border-cyan-400/50 text-[10px] text-white rounded-full font-mono">
               {formFieldsCount}
@@ -297,10 +297,10 @@ export const Toolbar: React.FC<ToolbarProps> = ({
           <button
             onClick={onOpenPageNumbersModal}
             title="Agregar o editar números de página"
-            className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-md font-medium text-slate-300 hover:text-white hover:bg-slate-800 transition-colors relative"
+            className="shrink-0 whitespace-nowrap flex items-center gap-1.5 px-2.5 py-1.5 rounded-md font-medium text-slate-300 hover:text-white hover:bg-slate-800 transition-colors relative"
           >
             <Hash className="w-3.5 h-3.5 text-indigo-400" />
-            <span className="hidden xl:inline">Núm. Página</span>
+            <span>Núm. Página</span>
             {pageNumbersEnabled && (
               <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" title="Numeración activa" />
             )}
@@ -311,10 +311,10 @@ export const Toolbar: React.FC<ToolbarProps> = ({
           <button
             onClick={onOpenGlobalFontModal}
             title="Modificar en automático el tamaño de letra de todo el documento"
-            className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-md font-medium text-slate-300 hover:text-white hover:bg-slate-800 transition-colors"
+            className="shrink-0 whitespace-nowrap flex items-center gap-1.5 px-2.5 py-1.5 rounded-md font-medium text-slate-300 hover:text-white hover:bg-slate-800 transition-colors"
           >
             <ALargeSmall className="w-3.5 h-3.5 text-[#00ff66]" />
-            <span className="hidden md:inline">Tamaño Global</span>
+            <span>Tamaño Global</span>
           </button>
         )}
 
@@ -322,19 +322,19 @@ export const Toolbar: React.FC<ToolbarProps> = ({
           <button
             onClick={onOpenTranslateTool}
             title="Traducir el PDF a otro idioma"
-            className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-md font-medium text-indigo-300 hover:text-white hover:bg-indigo-950/50 transition-colors"
+            className="shrink-0 whitespace-nowrap flex items-center gap-1.5 px-2.5 py-1.5 rounded-md font-medium text-indigo-300 hover:text-white hover:bg-indigo-950/50 transition-colors"
           >
             <Languages className="w-3.5 h-3.5" />
-            <span className="hidden xl:inline">Traducir</span>
+            <span>Traducir</span>
           </button>
         )}
       </div>
 
-      {/* Secondary Context Controls (Color, Typography, Size, Background, Formatting) */}
-      <div className="flex flex-wrap items-center gap-2">
+      {/* Secondary Context Controls (horizontally scrollable on mobile, wrapped on desktop) */}
+      <div className="flex flex-nowrap md:flex-wrap items-center gap-2 overflow-x-auto md:overflow-visible no-scrollbar">
         {/* TEXT SPECIFIC CONTROLS (Font, Size Stepper, Formatting, Transparent BG, Color) */}
         {isTextMode && (
-          <div className="flex flex-wrap items-center gap-1.5 bg-slate-900/90 p-1 rounded-lg border border-slate-800">
+          <div className="shrink-0 flex flex-nowrap md:flex-wrap items-center gap-1.5 bg-slate-900/90 p-1 rounded-lg border border-slate-800">
             {/* 1. FONT FAMILY / ESTILO DE LETRA */}
             <div className="flex items-center gap-1" title="Estilo / Familia de letra">
               <span className="text-[10px] text-slate-400 font-medium pl-1 hidden xl:inline">Fuente:</span>
@@ -488,7 +488,7 @@ export const Toolbar: React.FC<ToolbarProps> = ({
 
         {/* 5. COLOR PALETTE + CUSTOM COLOR PICKER */}
         {(activeTool === 'draw' || activeTool === 'highlight' || isTextMode) && (
-          <div className="flex items-center gap-1.5 bg-slate-900/90 p-1 rounded-lg border border-slate-800">
+          <div className="shrink-0 flex items-center gap-1.5 bg-slate-900/90 p-1 rounded-lg border border-slate-800">
             <span className="text-[10px] text-slate-400 font-medium pl-1 hidden xl:inline">Color:</span>
             <div className="flex items-center gap-1">
               {COLOR_PALETTE.map((c) => (
@@ -528,7 +528,7 @@ export const Toolbar: React.FC<ToolbarProps> = ({
 
         {/* Drawing stroke width */}
         {(activeTool === 'draw' || activeTool === 'highlight') && (
-          <div className="flex items-center gap-1 bg-slate-900/90 p-1 rounded-lg border border-slate-800">
+          <div className="shrink-0 flex items-center gap-1 bg-slate-900/90 p-1 rounded-lg border border-slate-800">
             <span className="text-slate-400 text-[10px] hidden sm:inline pl-1">Grosor:</span>
             {[2, 4, 8].map((w) => (
               <button
@@ -548,7 +548,7 @@ export const Toolbar: React.FC<ToolbarProps> = ({
         )}
 
         {/* Global Undo / Redo & Clear for drawings */}
-        <div className="flex items-center gap-1 bg-slate-900/90 p-1 rounded-lg border border-slate-800">
+        <div className="shrink-0 flex items-center gap-1 bg-slate-900/90 p-1 rounded-lg border border-slate-800">
           <button
             type="button"
             onClick={onUndo}
